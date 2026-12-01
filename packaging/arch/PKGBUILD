@@ -1,0 +1,24 @@
+pkgname=navette
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Two-way WebDAV folder sync daemon that reacts to changes, with a TUI'
+arch=('x86_64')
+license=('MIT')
+depends=('glib2' 'json-glib' 'curl' 'libsecret' 'ncurses' 'gcc-libs' 'glibc')
+makedepends=('meson' 'ninja' 'pkgconf' 'tomlplusplus')
+source=("${pkgname}-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  arch-meson "${pkgname}-${pkgver}" build
+  meson compile -C build
+}
+
+check() {
+  meson test -C build --print-errorlogs
+  build/navette --version
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir" --no-rebuild
+}

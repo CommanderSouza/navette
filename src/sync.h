@@ -1,0 +1,96 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Two-way sync of a local folder with a WebDAV folder. Each file is compared by its SHA-256
+// hash here and its ETag on the server against the last sync; text changed on both sides is
+// merged line by line, otherwise both versions are kept. Shared in spirit with Carnet's sync.
+namespace navette::sync {
+
+// Which relative paths take part ('/' separators). Folders are offered with a trailing '/'.
+using Filter = std::function<bool(std::string_view)>;
+
+struct RemoteFile {
+  std::string path;
+  std::string etag;
+  std::int64_t size = 0;
+};
+
+// The server side. Methods throw std::runtime_error on failure.
+class Remote {
+public:
+  virtual ~Remote() = default;
+  virtual std::vector<RemoteFile> list() = 0;
+  virtual std::string get(const std::string& path, std::string& etag) = 0;
+  // Creates or replaces a file and returns its new ETag; empty `ifMatch` means create only.
+  virtual std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) = 0;
+  virtual void remove(const std::string& path, const std::string& ifMatch) = 0;
+};
+
+// WebDAV over libcurl, e.g. https://cloud.example/remote.php/dav/files/USER/Folder
+class WebDav final : public Remote {
+public:
+  WebDav(std::string url, std::string user, std::string password, Filter include);
+  std::vector<RemoteFile> list() override;
+  std::string get(const std::string& path, std::string& etag) override;
+  std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) override;
+  void remove(const std::string& path, const std::string& ifMatch) override;
+
+private:
+  struct Response {
+    long status = 0;
+    std::string body;
+    std::string etag;
+  };
+  Response request(const std::string& method, const std::string& path, std::string_view body,
+                   const std::vector<std::string>& headers);
+  std::string urlFor(const std::string& path) const;
+  void makeFolders(const std::string& path);
+  std::string m_url;
+  std::string m_prefix;
+  std::string m_user;
+  std::string m_password;
+  Filter m_include;
+};
+
+// One file action, for the log.
+struct Event {
+  enum class Kind { Upload, Download, DeletedHere, DeletedThere, Merged, Conflict, Error };
+  Kind kind;
+  std::string path;
+  std::string detail;
+};
+
+struct Report {
+  int uploaded = 0;
+  int downloaded = 0;
+  int deletedHere = 0;
+  int deletedThere = 0;
+  int merged = 0;
+  int conflicts = 0;
+  std::vector<Event> events;
+  std::string error; // empty on success
+};
+
+struct Options {
+  Filter include;               // required
+  bool allowMassDelete = false; // otherwise more than a quarter of the files (and over 5) stops the run
+  bool trashToDesktop = true;   // files deleted on the server go to the desktop Trash
+};
+
+std::string sha256(std::string_view data);
+std::optional<std::string> merge3(std::string_view base, std::string_view local, std::string_view remote);
+std::string conflictName(std::string_view path);
+const char* kindName(Event::Kind kind);
+
+// One sync run. `state` holds hashes, ETags and the last synced copy of text files.
+Report run(const std::filesystem::path& local, const std::filesystem::path& state, Remote& remote,
+           const Options& options);
+
+} // namespace navette::sync

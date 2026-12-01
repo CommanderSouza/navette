@@ -1,0 +1,72 @@
+# Navette
+
+Navette keeps folders in two-way sync with WebDAV servers (Nextcloud, ownCloud, Synology,
+rclone serve and others) and reacts to every change, like the Nextcloud desktop client but for
+any WebDAV, and without a bisync command to keep running. A *navette* is a shuttle: back and
+forth on a fixed route.
+
+It is a command and a systemd user service, with `navette tui` for a lazygit-style view of
+what it is doing. Part of the Noctalia family of apps, without a graphical window.
+
+## How it syncs
+
+- Each pair links a local folder with a WebDAV folder. The daemon watches the folder with
+  inotify (new subfolders included) and syncs a few seconds after changes settle; it also
+  checks the server on the pair's interval (120 s by default) and on start.
+- Every file is compared by its SHA-256 hash here and its ETag on the server against the last
+  sync, so only what changed moves, in the right direction.
+- A text file changed on both sides is merged line by line. If both changed the same lines,
+  the server's version is kept beside yours as `name (conflict DATE).ext`. Nothing is lost.
+- A file deleted on one side is deleted on the other; locally it goes to the desktop Trash.
+  If one run would delete more than a quarter of the files, it stops and waits for
+  `navette sync --force NAME`.
+- Hidden files and folders are left out unless the pair sets `hidden = true`; editor leftovers
+  (`*~`, `*.swp`, `*.part`) always are, plus the pair's `ignore` patterns.
+- Passwords stay in the keyring (Secret Service). Use an app password where the server has
+  them.
+
+## Commands
+
+```
+navette add NAME LOCAL URL --user USER   pair a folder (asks for the password)
+navette login NAME                       store or replace the password
+navette status                           pairs, states, last syncs, errors
+navette sync [NAME] [--force]            sync now
+navette pause NAME / resume NAME
+navette log [NAME] [-n N] [-f]           activity, optionally following it
+navette tui                              the interactive view
+navette remove NAME                      forget a pair; files stay on both sides
+navette daemon                           what the service runs
+```
+
+Start the service with `systemctl --user enable --now navette`. Without it, `navette sync`
+runs the sync in the terminal and prints what it did.
+
+In `navette tui`: ↑↓ or j/k select a pair, Tab moves to the activity, `s` syncs the pair, `S`
+all of them, `p` pauses or resumes, `f` forces a sync past the mass-delete guard, `a` shows
+every pair's activity, `r` reloads the config, `q` quits.
+
+## Files
+
+- `~/.config/navette/config.toml`: the pairs (written by `navette add`, editable by hand; the
+  daemon reloads it on save).
+- `~/.local/state/navette/`: `status.json`, `log.jsonl` and each pair's sync state.
+
+```toml
+[[pair]]
+name = "notes"
+local = "~/Notes"
+remote = "https://cloud.example/remote.php/dav/files/me/Notes"
+user = "me"
+interval = 120
+hidden = false
+ignore = ["*.tmp", "node_modules"]
+```
+
+## Build
+
+```sh
+meson setup build
+meson compile -C build
+meson test -C build --print-errorlogs
+```

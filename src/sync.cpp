@@ -1,0 +1,705 @@
+#include "sync.h"
+
+#include <curl/curl.h>
+#include <glib.h>
+#include <json-glib/json-glib.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <format>
+#include <fstream>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+
+namespace navette::sync {
+namespace {
+
+constexpr std::int64_t maxFileSize = 50LL * 1024 * 1024;
+
+std::string readFile(const fs::path& path) {
+  gchar* data = nullptr;
+  gsize length = 0;
+  if (!g_file_get_contents(path.c_str(), &data, &length, nullptr)) {
+    throw std::runtime_error("could not read " + path.string());
+  }
+  std::string out(data, length);
+  g_free(data);
+  return out;
+}
+
+void writeFile(const fs::path& path, std::string_view data) {
+  fs::create_directories(path.parent_path());
+  GError* error = nullptr;
+  if (!g_file_set_contents_full(path.c_str(), data.data(), static_cast<gssize>(data.size()),
+                                G_FILE_SET_CONTENTS_CONSISTENT, 0644, &error)) {
+    std::string message = error ? error->message : "write failed";
+    g_clear_error(&error);
+    throw std::runtime_error(message);
+  }
+}
+
+std::string cleanEtag(std::string etag) {
+  if (etag.starts_with("W/")) {
+    etag.erase(0, 2);
+  }
+  std::erase(etag, '"');
+  return etag;
+}
+
+std::vector<std::string_view> lines(std::string_view text) {
+  std::vector<std::string_view> out;
+  std::size_t start = 0;
+  while (start < text.size()) {
+    const auto end = text.find('\n', start);
+    if (end == std::string_view::npos) {
+      out.push_back(text.substr(start));
+      break;
+    }
+    out.push_back(text.substr(start, end - start + 1)); // keep the newline
+    start = end + 1;
+  }
+  return out;
+}
+
+// For each base line, the index of the line it matches in `other` (longest common subsequence), or -1.
+std::vector<int> matchLines(const std::vector<std::string_view>& base, const std::vector<std::string_view>& other) {
+  const std::size_t n = base.size();
+  const std::size_t m = other.size();
+  std::vector<std::vector<std::uint32_t>> table(n + 1, std::vector<std::uint32_t>(m + 1, 0));
+  for (std::size_t i = n; i-- > 0;) {
+    for (std::size_t j = m; j-- > 0;) {
+      table[i][j] = base[i] == other[j] ? table[i + 1][j + 1] + 1 : std::max(table[i + 1][j], table[i][j + 1]);
+    }
+  }
+  std::vector<int> match(n, -1);
+  for (std::size_t i = 0, j = 0; i < n && j < m;) {
+    if (base[i] == other[j]) {
+      match[i] = static_cast<int>(j);
+      ++i;
+      ++j;
+    } else if (table[i + 1][j] >= table[i][j + 1]) {
+      ++i;
+    } else {
+      ++j;
+    }
+  }
+  return match;
+}
+
+// The sync state: per file, the hash and ETag both sides had after the last sync.
+struct Entry {
+  std::string hash;
+  std::string etag;
+};
+
+std::map<std::string, Entry> loadState(const fs::path& file) {
+  std::map<std::string, Entry> out;
+  JsonParser* parser = json_parser_new();
+  if (json_parser_load_from_file(parser, file.c_str(), nullptr)) {
+    JsonNode* root = json_parser_get_root(parser);
+    JsonObject* object = root && JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
+    JsonObject* files = object && json_object_has_member(object, "files") ? json_object_get_object_member(object, "files")
+                                                                          : nullptr;
+    GList* members = files ? json_object_get_members(files) : nullptr;
+    for (GList* it = members; it; it = it->next) {
+      const char* path = static_cast<const char*>(it->data);
+      JsonObject* item = json_object_get_object_member(files, path);
+      out[path] = {json_object_get_string_member_with_default(item, "hash", ""),
+                   json_object_get_string_member_with_default(item, "etag", "")};
+    }
+    g_list_free(members);
+  }
+  g_object_unref(parser);
+  return out;
+}
+
+void saveState(const fs::path& file, const std::map<std::string, Entry>& state) {
+  JsonObject* files = json_object_new();
+  for (const auto& [path, entry] : state) {
+    JsonObject* item = json_object_new();
+    json_object_set_string_member(item, "hash", entry.hash.c_str());
+    json_object_set_string_member(item, "etag", entry.etag.c_str());
+    json_object_set_object_member(files, path.c_str(), item);
+  }
+  JsonObject* object = json_object_new();
+  json_object_set_int_member(object, "version", 1);
+  json_object_set_object_member(object, "files", files);
+  JsonNode* root = json_node_new(JSON_NODE_OBJECT);
+  json_node_take_object(root, object);
+  JsonGenerator* generator = json_generator_new();
+  json_generator_set_root(generator, root);
+  gsize length = 0;
+  gchar* text = json_generator_to_data(generator, &length);
+  writeFile(file, std::string_view(text, length));
+  g_free(text);
+  g_object_unref(generator);
+  json_node_unref(root);
+}
+
+// Text worth merging line by line: valid UTF-8, no NUL bytes, not huge.
+bool mergeable(std::string_view data) {
+  return data.size() <= 2U * 1024 * 1024 && data.find('\0') == std::string_view::npos
+         && g_utf8_validate(data.data(), static_cast<gssize>(data.size()), nullptr);
+}
+
+std::size_t collect(char* data, std::size_t size, std::size_t count, void* out) {
+  static_cast<std::string*>(out)->append(data, size * count);
+  return size * count;
+}
+
+std::size_t header(char* data, std::size_t size, std::size_t count, void* out) {
+  std::string_view line(data, size * count);
+  const auto colon = line.find(':');
+  if (colon != std::string_view::npos) {
+    std::string name(line.substr(0, colon));
+    std::ranges::transform(name, name.begin(), [](unsigned char c) { return std::tolower(c); });
+    // Nextcloud sends the real ETag in OC-ETag when ETag is weakened by a proxy.
+    if (name == "etag" || name == "oc-etag") {
+      auto value = std::string(line.substr(colon + 1));
+      value.erase(0, value.find_first_not_of(" \t"));
+      value.erase(value.find_last_not_of(" \t\r\n") + 1);
+      auto& etag = *static_cast<std::string*>(out);
+      if (etag.empty() || name == "oc-etag") {
+        etag = value;
+      }
+    }
+  }
+  return size * count;
+}
+
+// A WebDAV multistatus, element names without their namespace prefix.
+struct PropfindParser {
+  struct Item {
+    std::string href;
+    std::string etag;
+    std::int64_t size = 0;
+    bool folder = false;
+  };
+  std::vector<Item> items;
+  Item current;
+  std::string element;
+  std::string text;
+};
+
+std::string localName(const char* name) {
+  const char* colon = std::strrchr(name, ':');
+  return colon ? colon + 1 : name;
+}
+
+std::vector<PropfindParser::Item> parseMultistatus(const std::string& xml) {
+  PropfindParser state;
+  GMarkupParser parser{};
+  parser.start_element = +[](GMarkupParseContext*, const gchar* name, const gchar**, const gchar**, gpointer data,
+                             GError**) {
+    auto& self = *static_cast<PropfindParser*>(data);
+    const auto element = localName(name);
+    if (element == "response") {
+      self.current = {};
+    } else if (element == "collection") {
+      self.current.folder = true;
+    }
+    self.element = element;
+    self.text.clear();
+  };
+  parser.text = +[](GMarkupParseContext*, const gchar* text, gsize length, gpointer data, GError**) {
+    static_cast<PropfindParser*>(data)->text.append(text, length);
+  };
+  parser.end_element = +[](GMarkupParseContext*, const gchar* name, gpointer data, GError**) {
+    auto& self = *static_cast<PropfindParser*>(data);
+    const auto element = localName(name);
+    if (element == "href") {
+      self.current.href = self.text;
+    } else if (element == "getetag") {
+      self.current.etag = cleanEtag(self.text);
+    } else if (element == "getcontentlength") {
+      self.current.size = std::strtoll(self.text.c_str(), nullptr, 10);
+    } else if (element == "response") {
+      self.items.push_back(self.current);
+    }
+    self.text.clear();
+  };
+  GMarkupParseContext* context = g_markup_parse_context_new(&parser, G_MARKUP_DEFAULT_FLAGS, &state, nullptr);
+  GError* error = nullptr;
+  const bool ok = g_markup_parse_context_parse(context, xml.data(), static_cast<gssize>(xml.size()), &error)
+                  && g_markup_parse_context_end_parse(context, &error);
+  g_markup_parse_context_free(context);
+  if (!ok) {
+    std::string message = error ? error->message : "bad XML";
+    g_clear_error(&error);
+    throw std::runtime_error("The server's file list could not be read: " + message);
+  }
+  return state.items;
+}
+
+} // namespace
+
+std::string sha256(std::string_view data) {
+  gchar* digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar*>(data.data()),
+                                              data.size());
+  std::string out = digest;
+  g_free(digest);
+  return out;
+}
+
+std::optional<std::string> merge3(std::string_view base, std::string_view local, std::string_view remote) {
+  if (local == remote) {
+    return std::string(local);
+  }
+  if (local == base) {
+    return std::string(remote);
+  }
+  if (remote == base) {
+    return std::string(local);
+  }
+  const auto b = lines(base);
+  const auto l = lines(local);
+  const auto r = lines(remote);
+  const auto ml = matchLines(b, l);
+  const auto mr = matchLines(b, r);
+  std::string out;
+  std::size_t i = 0;
+  std::size_t pl = 0;
+  std::size_t pr = 0;
+  const auto join = [](const std::vector<std::string_view>& v, std::size_t from, std::size_t to) {
+    std::string s;
+    for (std::size_t k = from; k < to; ++k) {
+      s += v[k];
+    }
+    return s;
+  };
+  // Walk stable lines (unchanged on both sides); settle each chunk between them.
+  while (true) {
+    std::size_t next = i;
+    while (next < b.size()
+           && !(ml[next] >= static_cast<int>(pl) && mr[next] >= static_cast<int>(pr))) {
+      ++next;
+    }
+    const std::size_t endL = next < b.size() ? static_cast<std::size_t>(ml[next]) : l.size();
+    const std::size_t endR = next < b.size() ? static_cast<std::size_t>(mr[next]) : r.size();
+    const auto chunkB = join(b, i, next);
+    const auto chunkL = join(l, pl, endL);
+    const auto chunkR = join(r, pr, endR);
+    if (chunkL == chunkB) {
+      out += chunkR;
+    } else if (chunkR == chunkB || chunkL == chunkR) {
+      out += chunkL;
+    } else {
+      return std::nullopt; // both sides changed these lines differently
+    }
+    if (next >= b.size()) {
+      break;
+    }
+    out += b[next];
+    i = next + 1;
+    pl = endL + 1;
+    pr = endR + 1;
+  }
+  return out;
+}
+
+std::string conflictName(std::string_view path) {
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm local{};
+  localtime_r(&now, &local);
+  const auto stamp = std::format("{:04}-{:02}-{:02} {:02}{:02}", local.tm_year + 1900, local.tm_mon + 1,
+                                 local.tm_mday, local.tm_hour, local.tm_min);
+  const auto slash = path.rfind('/');
+  const auto dot = path.rfind('.');
+  if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash)) {
+    return std::format("{} (conflict {})", path, stamp);
+  }
+  return std::format("{} (conflict {}){}", path.substr(0, dot), stamp, path.substr(dot));
+}
+
+WebDav::WebDav(std::string url, std::string user, std::string password, Filter include)
+    : m_url(std::move(url)), m_user(std::move(user)), m_password(std::move(password)), m_include(std::move(include)) {
+  static const bool initialised = [] { return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; }();
+  (void)initialised;
+  if (!m_url.ends_with('/')) {
+    m_url += '/';
+  }
+  // The path part of the URL, decoded, as servers echo it back in hrefs.
+  const auto scheme = m_url.find("://");
+  const auto pathStart = scheme == std::string::npos ? std::string::npos : m_url.find('/', scheme + 3);
+  const auto rawPath = pathStart == std::string::npos ? std::string("/") : m_url.substr(pathStart);
+  char* decoded = g_uri_unescape_string(rawPath.c_str(), nullptr);
+  m_prefix = decoded ? decoded : rawPath;
+  g_free(decoded);
+}
+
+std::string WebDav::urlFor(const std::string& path) const {
+  std::string out = m_url;
+  std::size_t start = 0;
+  while (start <= path.size()) {
+    const auto slash = path.find('/', start);
+    const auto part = path.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+    char* escaped = g_uri_escape_string(part.c_str(), nullptr, FALSE);
+    out += escaped;
+    g_free(escaped);
+    if (slash == std::string::npos) {
+      break;
+    }
+    out += '/';
+    start = slash + 1;
+  }
+  return out;
+}
+
+WebDav::Response WebDav::request(const std::string& method, const std::string& path, std::string_view body,
+                                 const std::vector<std::string>& headers) {
+  CURL* curl = curl_easy_init();
+  if (!curl) {
+    throw std::runtime_error("Could not start a network request.");
+  }
+  Response response;
+  const auto url = path.empty() ? m_url : urlFor(path);
+  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
+  curl_easy_setopt(curl, CURLOPT_USERNAME, m_user.c_str());
+  curl_easy_setopt(curl, CURLOPT_PASSWORD, m_password.c_str());
+  curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "Navette");
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &collect);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+  curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &header);
+  curl_easy_setopt(curl, CURLOPT_HEADERDATA, &response.etag);
+  if (method == "PUT" || method == "PROPFIND") {
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+  }
+  if (method == "GET") {
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+  }
+  curl_slist* list = nullptr;
+  for (const auto& line : headers) {
+    list = curl_slist_append(list, line.c_str());
+  }
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+  const CURLcode code = curl_easy_perform(curl);
+  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
+  curl_slist_free_all(list);
+  curl_easy_cleanup(curl);
+  if (code != CURLE_OK) {
+    throw std::runtime_error(std::format("Could not reach the server: {}", curl_easy_strerror(code)));
+  }
+  if (response.status == 401) {
+    throw std::runtime_error("The server refused the username or password.");
+  }
+  response.etag = cleanEtag(response.etag);
+  return response;
+}
+
+std::vector<RemoteFile> WebDav::list() {
+  static constexpr std::string_view query =
+      R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>)"
+      R"(<d:getcontentlength/></d:prop></d:propfind>)";
+  std::vector<RemoteFile> out;
+  std::vector<std::string> folders{""};
+  // Depth 1, folder by folder: servers like Nextcloud refuse "infinity".
+  while (!folders.empty()) {
+    const auto folder = folders.back();
+    folders.pop_back();
+    const auto response = request("PROPFIND", folder.empty() ? std::string{} : folder + "/", query,
+                                  {"Depth: 1", "Content-Type: application/xml; charset=utf-8"});
+    if (response.status == 404 && folder.empty()) {
+      throw std::runtime_error("The sync folder does not exist on the server.");
+    }
+    if (response.status != 207) {
+      throw std::runtime_error(std::format("The server answered {} when listing files.", response.status));
+    }
+    for (const auto& item : parseMultistatus(response.body)) {
+      // hrefs may be absolute URLs or paths, escaped; make them relative to the folder.
+      auto href = item.href;
+      if (const auto scheme = href.find("://"); scheme != std::string::npos) {
+        const auto slash = href.find('/', scheme + 3);
+        href = slash == std::string::npos ? "/" : href.substr(slash);
+      }
+      char* decoded = g_uri_unescape_string(href.c_str(), nullptr);
+      std::string path = decoded ? decoded : href;
+      g_free(decoded);
+      if (!path.starts_with(m_prefix)) {
+        continue;
+      }
+      path.erase(0, m_prefix.size());
+      while (path.ends_with('/')) {
+        path.pop_back();
+      }
+      if (path.empty() || path == folder || !m_include(item.folder ? path + "/" : path)) {
+        continue;
+      }
+      if (item.folder) {
+        folders.push_back(path);
+      } else {
+        out.push_back({path, item.etag, item.size});
+      }
+    }
+  }
+  return out;
+}
+
+std::string WebDav::get(const std::string& path, std::string& etag) {
+  auto response = request("GET", path, {}, {});
+  if (response.status != 200) {
+    throw std::runtime_error(std::format("Downloading “{}” failed ({}).", path, response.status));
+  }
+  etag = response.etag;
+  return std::move(response.body);
+}
+
+void WebDav::makeFolders(const std::string& path) {
+  std::size_t at = 0;
+  while ((at = path.find('/', at)) != std::string::npos) {
+    request("MKCOL", path.substr(0, at) + "/", {}, {}); // 405 when it already exists: fine
+    ++at;
+  }
+}
+
+std::string WebDav::put(const std::string& path, std::string_view data, const std::string& ifMatch) {
+  const std::vector<std::string> guard{ifMatch.empty() ? std::string("If-None-Match: *")
+                                                       : std::format("If-Match: \"{}\"", ifMatch)};
+  auto response = request("PUT", path, data, guard);
+  if (response.status == 409 || response.status == 404) {
+    makeFolders(path);
+    response = request("PUT", path, data, guard);
+  }
+  if (response.status == 412) {
+    throw std::runtime_error(std::format("“{}” changed on the server meanwhile; it syncs next time.", path));
+  }
+  if (response.status < 200 || response.status >= 300) {
+    throw std::runtime_error(std::format("Uploading “{}” failed ({}).", path, response.status));
+  }
+  if (!response.etag.empty()) {
+    return response.etag;
+  }
+  for (const auto& file : list()) { // the server did not say; ask
+    if (file.path == path) {
+      return file.etag;
+    }
+  }
+  return {};
+}
+
+void WebDav::remove(const std::string& path, const std::string& ifMatch) {
+  const auto response = request("DELETE", path, {}, {std::format("If-Match: \"{}\"", ifMatch)});
+  if (response.status != 204 && response.status != 200 && response.status != 404) {
+    throw std::runtime_error(std::format("Deleting “{}” on the server failed ({}).", path, response.status));
+  }
+}
+
+const char* kindName(Event::Kind kind) {
+  switch (kind) {
+  case Event::Kind::Upload: return "upload";
+  case Event::Kind::Download: return "download";
+  case Event::Kind::DeletedHere: return "deleted-here";
+  case Event::Kind::DeletedThere: return "deleted-there";
+  case Event::Kind::Merged: return "merged";
+  case Event::Kind::Conflict: return "conflict";
+  case Event::Kind::Error: return "error";
+  }
+  return "?";
+}
+
+Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, const Options& options) {
+  const bool allowMassDelete = options.allowMassDelete;
+  Report report;
+  try {
+    const auto stateFile = stateDir / "state.json";
+    const auto baseDir = stateDir / "base";
+    auto state = loadState(stateFile);
+
+    // This side: every syncable file and its hash.
+    std::map<std::string, std::string> local; // path -> hash
+    std::error_code error;
+    for (auto it = fs::recursive_directory_iterator(vault, fs::directory_options::skip_permission_denied, error);
+         it != fs::recursive_directory_iterator(); it.increment(error)) {
+      if (error) {
+        break;
+      }
+      const auto relative = fs::relative(it->path(), vault).generic_string();
+      if (!options.include(it->is_directory() ? relative + "/" : relative)) {
+        if (it->is_directory()) {
+          it.disable_recursion_pending();
+        }
+        continue;
+      }
+      if (it->is_regular_file() && static_cast<std::int64_t>(it->file_size()) <= maxFileSize) {
+        local[relative] = sha256(readFile(it->path()));
+      }
+    }
+    std::map<std::string, RemoteFile> there;
+    for (auto& file : remote.list()) {
+      if (file.size <= maxFileSize) {
+        there[file.path] = file;
+      }
+    }
+
+    std::set<std::string> paths;
+    for (const auto& [path, hash] : local) paths.insert(path);
+    for (const auto& [path, file] : there) paths.insert(path);
+    for (const auto& [path, entry] : state) paths.insert(path);
+
+    enum class Step { None, Upload, Download, DeleteHere, DeleteThere, Both, Forget };
+    std::vector<std::pair<std::string, Step>> plan;
+    int deletions = 0;
+    for (const auto& path : paths) {
+      const auto l = local.find(path);
+      const auto r = there.find(path);
+      const auto s = state.find(path);
+      const bool hasL = l != local.end();
+      const bool hasR = r != there.end();
+      Step step = Step::None;
+      if (s == state.end()) {
+        step = hasL && hasR ? Step::Both : hasL ? Step::Upload : hasR ? Step::Download : Step::None;
+      } else {
+        const bool changedL = !hasL || l->second != s->second.hash;
+        const bool changedR = !hasR || r->second.etag != s->second.etag;
+        if (!hasL && !hasR) {
+          step = Step::Forget;
+        } else if (!hasL) {
+          step = changedR ? Step::Download : Step::DeleteThere; // deleted here
+        } else if (!hasR) {
+          step = changedL ? Step::Upload : Step::DeleteHere; // deleted on the server
+        } else if (changedL && changedR) {
+          step = Step::Both;
+        } else if (changedL) {
+          step = Step::Upload;
+        } else if (changedR) {
+          step = Step::Download;
+        }
+      }
+      if (step == Step::DeleteHere || step == Step::DeleteThere) {
+        ++deletions;
+      }
+      if (step != Step::None) {
+        plan.emplace_back(path, step);
+      }
+    }
+    // Something wiping most files (a broken mount, an emptied folder) should not spread.
+    const auto total = std::max<std::size_t>(local.size(), there.size());
+    if (!allowMassDelete && deletions > 5 && static_cast<std::size_t>(deletions) * 4 > total) {
+      report.error = std::format("Sync stopped: {} files would be deleted. Check both sides, then run "
+                                 "`navette sync --force NAME`.", deletions);
+      return report;
+    }
+
+    const auto saveBase = [&](const std::string& path, std::string_view text) {
+      std::error_code ignored;
+      if (mergeable(text)) {
+        writeFile(baseDir / path, text);
+      } else {
+        fs::remove(baseDir / path, ignored);
+      }
+    };
+    for (const auto& [path, step] : plan) {
+      try {
+        const auto file = vault / path;
+        switch (step) {
+        case Step::Upload: {
+          const auto data = readFile(file);
+          const auto s = state.find(path);
+          const auto r = there.find(path);
+          const auto etag = remote.put(path, data, r != there.end() ? r->second.etag : std::string{});
+          (void)s;
+          state[path] = {sha256(data), etag};
+          saveBase(path, data);
+          ++report.uploaded;
+          report.events.push_back({Event::Kind::Upload, path, {}});
+          break;
+        }
+        case Step::Download: {
+          std::string etag;
+          const auto data = remote.get(path, etag);
+          writeFile(file, data);
+          state[path] = {sha256(data), etag.empty() ? there[path].etag : etag};
+          saveBase(path, data);
+          ++report.downloaded;
+          report.events.push_back({Event::Kind::Download, path, {}});
+          break;
+        }
+        case Step::DeleteHere: {
+          // Into the desktop Trash, so it can be brought back.
+          GFile* gfile = g_file_new_for_path(file.c_str());
+          GError* trashError = nullptr;
+          const bool trashed = options.trashToDesktop && g_file_trash(gfile, nullptr, &trashError);
+          g_object_unref(gfile);
+          if (!trashed) {
+            g_clear_error(&trashError);
+            fs::remove(file); // no Trash on this file system
+          }
+          state.erase(path);
+          fs::remove(baseDir / path, error);
+          ++report.deletedHere;
+          report.events.push_back({Event::Kind::DeletedHere, path, trashed ? "moved to Trash" : "deleted"});
+          break;
+        }
+        case Step::DeleteThere:
+          remote.remove(path, there[path].etag);
+          state.erase(path);
+          fs::remove(baseDir / path, error);
+          ++report.deletedThere;
+          report.events.push_back({Event::Kind::DeletedThere, path, {}});
+          break;
+        case Step::Forget:
+          state.erase(path);
+          fs::remove(baseDir / path, error);
+          break;
+        case Step::Both: {
+          const auto mine = readFile(file);
+          std::string etag;
+          const auto theirs = remote.get(path, etag);
+          if (etag.empty()) {
+            etag = there[path].etag;
+          }
+          if (mine == theirs) {
+            state[path] = {sha256(mine), etag};
+            saveBase(path, mine);
+            break;
+          }
+          std::optional<std::string> merged;
+          if (mergeable(mine) && mergeable(theirs) && fs::exists(baseDir / path)) {
+            merged = merge3(readFile(baseDir / path), mine, theirs);
+          }
+          if (merged) {
+            writeFile(file, *merged);
+            const auto newEtag = remote.put(path, *merged, etag);
+            state[path] = {sha256(*merged), newEtag};
+            saveBase(path, *merged);
+            ++report.merged;
+            report.events.push_back({Event::Kind::Merged, path, "changed on both sides, merged"});
+          } else {
+            // Keep both: the server's version beside this one, which goes up as the file.
+            const auto copy = conflictName(path);
+            writeFile(vault / copy, theirs);
+            report.events.push_back({Event::Kind::Conflict, path, "server version kept as " + copy});
+            const auto newEtag = remote.put(path, mine, etag);
+            state[path] = {sha256(mine), newEtag};
+            saveBase(path, mine);
+            ++report.conflicts;
+          }
+          break;
+        }
+        case Step::None: break;
+        }
+      } catch (const std::exception& failure) {
+        report.events.push_back({Event::Kind::Error, path, failure.what()});
+        if (report.error.empty()) {
+          report.error = failure.what(); // keep going; the rest may still sync
+        }
+      }
+    }
+    saveState(stateFile, state);
+  } catch (const std::exception& failure) {
+    report.error = failure.what();
+  }
+  return report;
+}
+
+} // namespace navette::sync

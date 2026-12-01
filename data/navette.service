@@ -1,0 +1,14 @@
+[Unit]
+Description=Navette: two-way WebDAV folder sync
+Documentation=man:navette(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/navette daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

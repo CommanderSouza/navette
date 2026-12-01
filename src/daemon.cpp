@@ -1,0 +1,434 @@
+#include "daemon.h"
+
+#include "config.h"
+#include "journal.h"
+#include "sync.h"
+
+#include <glib-unix.h>
+#include <glib.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+
+#include <array>
+#include <filesystem>
+#include <format>
+#include <map>
+#include <memory>
+#include <print>
+#include <thread>
+#include <utility>
+
+namespace fs = std::filesystem;
+
+namespace navette {
+namespace {
+
+constexpr std::uint32_t watchMask = IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO
+                                    | IN_DELETE_SELF | IN_ATTRIB;
+
+struct Result {
+  sync::Report report;
+};
+
+// One folder pair: its watches, timers and the sync running for it.
+struct Worker {
+  Pair pair;
+  int fd = -1;
+  guint ioSource = 0;
+  guint debounce = 0;
+  guint periodic = 0;
+  std::map<int, std::string> watches; // watch descriptor -> folder relative to the pair's root
+  bool running = false;
+  bool again = false;
+  bool force = false;
+  std::thread thread;
+};
+
+class Daemon {
+public:
+  int run();
+
+private:
+  void load();
+  void unload();
+  void watchTree(Worker& worker, const std::string& relative);
+  void onChange(Worker& worker);
+  void schedule(Worker& worker, int seconds);
+  void startSync(Worker& worker);
+  void finishSync(Worker& worker, sync::Report report);
+  void readRequests();
+  void setState(const std::string& name, const std::string& state);
+  Worker* find(const std::string& name);
+
+  GMainLoop* m_loop = nullptr;
+  Status m_status;
+  std::set<std::string> m_paused;
+  std::vector<std::unique_ptr<Worker>> m_workers;
+  int m_controlFd = -1; // the requests folder and the config file
+  guint m_controlSource = 0;
+  int m_configWatch = -1;
+  int m_requestWatch = -1;
+};
+
+Worker* Daemon::find(const std::string& name) {
+  for (auto& worker : m_workers) {
+    if (worker->pair.name == name) {
+      return worker.get();
+    }
+  }
+  return nullptr;
+}
+
+void Daemon::setState(const std::string& name, const std::string& state) {
+  m_status.pairs[name].state = state;
+  m_status.updated = now();
+  writeStatus(m_status);
+}
+
+void Daemon::watchTree(Worker& worker, const std::string& relative) {
+  const auto folder = relative.empty() ? worker.pair.local : worker.pair.local / relative;
+  const int wd = inotify_add_watch(worker.fd, folder.c_str(), watchMask);
+  if (wd >= 0) {
+    worker.watches[wd] = relative;
+  }
+  std::error_code error;
+  for (const auto& entry : fs::directory_iterator(folder, fs::directory_options::skip_permission_denied, error)) {
+    if (entry.is_directory(error) && !entry.is_symlink(error)) {
+      const auto child = relative.empty() ? entry.path().filename().string()
+                                          : relative + "/" + entry.path().filename().string();
+      if (included(worker.pair, child + "/")) {
+        watchTree(worker, child);
+      }
+    }
+  }
+}
+
+void Daemon::onChange(Worker& worker) {
+  std::array<char, 16384> buffer{};
+  bool relevant = false;
+  while (true) {
+    const auto length = read(worker.fd, buffer.data(), buffer.size());
+    if (length <= 0) {
+      break;
+    }
+    for (char* at = buffer.data(); at < buffer.data() + length;) {
+      const auto* event = reinterpret_cast<inotify_event*>(at);
+      at += sizeof(inotify_event) + event->len;
+      if (event->mask & IN_Q_OVERFLOW) {
+        relevant = true; // too many to follow: sync looks at everything anyway
+        continue;
+      }
+      const auto it = worker.watches.find(event->wd);
+      if (it == worker.watches.end()) {
+        continue;
+      }
+      if (event->mask & IN_IGNORED) {
+        worker.watches.erase(it);
+        continue;
+      }
+      if (event->len == 0) {
+        continue;
+      }
+      const std::string name(event->name);
+      const auto relative = it->second.empty() ? name : it->second + "/" + name;
+      const bool folder = (event->mask & IN_ISDIR) != 0;
+      if (!included(worker.pair, folder ? relative + "/" : relative)) {
+        continue;
+      }
+      if (folder && (event->mask & (IN_CREATE | IN_MOVED_TO))) {
+        watchTree(worker, relative);
+      }
+      relevant = true;
+    }
+  }
+  if (relevant) {
+    schedule(worker, 3); // let a burst of saves settle first
+  }
+}
+
+void Daemon::schedule(Worker& worker, int seconds) {
+  if (m_paused.contains(worker.pair.name)) {
+    return;
+  }
+  if (worker.debounce) {
+    g_source_remove(worker.debounce);
+  }
+  struct Ticket {
+    Daemon* daemon;
+    std::string name;
+  };
+  worker.debounce = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, static_cast<guint>(seconds), +[](gpointer data) -> gboolean {
+    auto* ticket = static_cast<Ticket*>(data);
+    if (auto* target = ticket->daemon->find(ticket->name)) {
+      target->debounce = 0;
+      ticket->daemon->startSync(*target);
+    }
+    return G_SOURCE_REMOVE;
+  }, new Ticket{this, worker.pair.name}, +[](gpointer data) { delete static_cast<Ticket*>(data); });
+}
+
+void Daemon::startSync(Worker& worker) {
+  if (m_paused.contains(worker.pair.name)) {
+    return;
+  }
+  if (worker.running) {
+    worker.again = true;
+    return;
+  }
+  std::error_code error;
+  if (!fs::is_directory(worker.pair.local, error)) {
+    auto& status = m_status.pairs[worker.pair.name];
+    status.lastError = "The local folder does not exist: " + worker.pair.local.string();
+    setState(worker.pair.name, "error");
+    return;
+  }
+  if (worker.thread.joinable()) {
+    worker.thread.join();
+  }
+  worker.running = true;
+  setState(worker.pair.name, "syncing");
+  const auto password = loadPassword(worker.pair).value_or(std::string{});
+  const bool force = std::exchange(worker.force, false);
+  worker.thread = std::thread([this, pair = worker.pair, password, force] {
+    const auto filter = [pair](std::string_view path) { return included(pair, path); };
+    sync::WebDav remote(pair.remote, pair.user, password, filter);
+    auto report = sync::run(pair.local, pairState(pair.name), remote,
+                            {.include = filter, .allowMassDelete = force, .trashToDesktop = true});
+    struct Delivery {
+      Daemon* daemon;
+      std::string name;
+      sync::Report report;
+    };
+    g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer data) -> gboolean {
+      auto* delivery = static_cast<Delivery*>(data);
+      if (auto* target = delivery->daemon->find(delivery->name)) {
+        delivery->daemon->finishSync(*target, std::move(delivery->report));
+      }
+      return G_SOURCE_REMOVE;
+    }, new Delivery{this, pair.name, std::move(report)}, +[](gpointer data) { delete static_cast<Delivery*>(data); });
+  });
+}
+
+void Daemon::finishSync(Worker& worker, sync::Report report) {
+  worker.running = false;
+  auto& status = m_status.pairs[worker.pair.name];
+  status.lastRun = now();
+  status.uploaded = report.uploaded;
+  status.downloaded = report.downloaded;
+  status.deleted = report.deletedHere + report.deletedThere;
+  status.conflicts = report.conflicts;
+  status.lastError = report.error;
+  if (report.error.empty()) {
+    status.lastSync = status.lastRun;
+  }
+  for (const auto& event : report.events) {
+    appendLog({0, worker.pair.name, sync::kindName(event.kind), event.path, event.detail});
+  }
+  const int changes = report.uploaded + report.downloaded + report.deletedHere + report.deletedThere + report.merged;
+  if (changes > 0 || !report.error.empty()) {
+    appendLog({0, worker.pair.name, report.error.empty() ? "sync" : "error", "",
+               report.error.empty()
+                   ? std::format("{} up, {} down, {} deleted, {} merged, {} conflicts", report.uploaded,
+                                 report.downloaded, report.deletedHere + report.deletedThere, report.merged,
+                                 report.conflicts)
+                   : report.error});
+  }
+  setState(worker.pair.name, report.error.empty() ? "idle" : "error");
+  // Files written by the sync itself show up as changes; another run settles them.
+  if (std::exchange(worker.again, false)) {
+    schedule(worker, 2);
+  } else if (!report.error.empty() && worker.pair.interval > 30) {
+    schedule(worker, 30); // the server may be back sooner than the next check
+  }
+}
+
+void Daemon::load() {
+  Config config;
+  try {
+    config = loadConfig();
+  } catch (const std::exception& error) {
+    appendLog({0, "", "error", "", error.what()});
+    std::println(stderr, "navette: {}", error.what());
+  }
+  m_paused = readPaused();
+  std::map<std::string, PairStatus> kept;
+  for (const auto& pair : config.pairs) {
+    kept[pair.name] = m_status.pairs.contains(pair.name) ? m_status.pairs[pair.name] : PairStatus{};
+    kept[pair.name].state = m_paused.contains(pair.name) ? "paused" : "waiting";
+    auto worker = std::make_unique<Worker>();
+    worker->pair = pair;
+    worker->fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    std::error_code error;
+    if (fs::is_directory(pair.local, error)) {
+      watchTree(*worker, "");
+    }
+    struct Ticket {
+      Daemon* daemon;
+      std::string name;
+    };
+    GIOChannel* channel = g_io_channel_unix_new(worker->fd);
+    worker->ioSource = g_io_add_watch_full(channel, G_PRIORITY_DEFAULT, G_IO_IN, +[](GIOChannel*, GIOCondition, gpointer data) -> gboolean {
+      auto* ticket = static_cast<Ticket*>(data);
+      if (auto* target = ticket->daemon->find(ticket->name)) {
+        ticket->daemon->onChange(*target);
+      }
+      return G_SOURCE_CONTINUE;
+    }, new Ticket{this, pair.name}, +[](gpointer data) { delete static_cast<Ticket*>(data); });
+    g_io_channel_unref(channel);
+    // The server is checked on the pair's interval; local changes do not wait for it.
+    worker->periodic = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, static_cast<guint>(pair.interval), +[](gpointer data) -> gboolean {
+      auto* ticket = static_cast<Ticket*>(data);
+      if (auto* target = ticket->daemon->find(ticket->name)) {
+        ticket->daemon->startSync(*target);
+      }
+      return G_SOURCE_CONTINUE;
+    }, new Ticket{this, pair.name}, +[](gpointer data) { delete static_cast<Ticket*>(data); });
+    m_workers.push_back(std::move(worker));
+  }
+  m_status.pairs = std::move(kept);
+  m_status.updated = now();
+  writeStatus(m_status);
+  for (auto& worker : m_workers) {
+    schedule(*worker, 1); // sync on start
+  }
+}
+
+void Daemon::unload() {
+  for (auto& worker : m_workers) {
+    for (const guint source : {worker->ioSource, worker->debounce, worker->periodic}) {
+      if (source) {
+        g_source_remove(source);
+      }
+    }
+    if (worker->thread.joinable()) {
+      worker->thread.join();
+    }
+    if (worker->fd >= 0) {
+      close(worker->fd);
+    }
+  }
+  m_workers.clear();
+  // Finished syncs still queued for the old workers find no worker by name and do nothing.
+}
+
+void Daemon::readRequests() {
+  // Drain the control watch, then act on every request file present.
+  std::array<char, 4096> buffer{};
+  bool reload = false;
+  while (true) {
+    const auto length = read(m_controlFd, buffer.data(), buffer.size());
+    if (length <= 0) {
+      break;
+    }
+    for (char* at = buffer.data(); at < buffer.data() + length;) {
+      const auto* event = reinterpret_cast<inotify_event*>(at);
+      at += sizeof(inotify_event) + event->len;
+      if (event->wd == m_configWatch && event->len > 0 && std::string_view(event->name) == "config.toml") {
+        reload = true;
+      }
+    }
+  }
+  std::error_code error;
+  for (const auto& entry : fs::directory_iterator(requestsDir(), error)) {
+    gchar* data = nullptr;
+    if (!g_file_get_contents(entry.path().c_str(), &data, nullptr, nullptr)) {
+      continue;
+    }
+    std::string text = data;
+    g_free(data);
+    fs::remove(entry.path(), error);
+    const auto space = text.find(' ');
+    const auto action = text.substr(0, space);
+    auto name = space == std::string::npos ? std::string("*") : text.substr(space + 1);
+    while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) {
+      name.pop_back();
+    }
+    if (action == "reload") {
+      reload = true;
+      continue;
+    }
+    if (action == "pause" || action == "resume") {
+      m_paused = readPaused();
+      for (auto& worker : m_workers) {
+        const bool paused = m_paused.contains(worker->pair.name);
+        if (paused && !worker->running) {
+          setState(worker->pair.name, "paused");
+        } else if (!paused && m_status.pairs[worker->pair.name].state == "paused") {
+          setState(worker->pair.name, "waiting");
+          schedule(*worker, 1);
+        }
+      }
+      continue;
+    }
+    for (auto& worker : m_workers) {
+      if (name == "*" || worker->pair.name == name) {
+        worker->force = action == "force";
+        startSync(*worker);
+      }
+    }
+  }
+  if (reload) {
+    appendLog({0, "", "info", "", "configuration reloaded"});
+    unload();
+    load();
+  }
+}
+
+int Daemon::run() {
+  const auto running = readStatus();
+  if (daemonRunning(running) && running.pid != getpid()) {
+    std::println(stderr, "navette: the daemon is already running (pid {}).", running.pid);
+    return 1;
+  }
+  fs::create_directories(requestsDir());
+  fs::create_directories(configFile().parent_path());
+  m_loop = g_main_loop_new(nullptr, FALSE);
+  m_status = running;
+  m_status.pid = getpid();
+  // Requests from the CLI and edits to the config file wake the daemon.
+  m_controlFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  m_requestWatch = inotify_add_watch(m_controlFd, requestsDir().c_str(), IN_CLOSE_WRITE | IN_MOVED_TO);
+  m_configWatch = inotify_add_watch(m_controlFd, configFile().parent_path().c_str(), IN_CLOSE_WRITE | IN_MOVED_TO);
+  GIOChannel* channel = g_io_channel_unix_new(m_controlFd);
+  m_controlSource = g_io_add_watch(channel, G_IO_IN, +[](GIOChannel*, GIOCondition, gpointer data) -> gboolean {
+    static_cast<Daemon*>(data)->readRequests();
+    return G_SOURCE_CONTINUE;
+  }, this);
+  g_io_channel_unref(channel);
+  for (const int signal : {SIGTERM, SIGINT}) {
+    g_unix_signal_add(signal, +[](gpointer loop) -> gboolean {
+      g_main_loop_quit(static_cast<GMainLoop*>(loop));
+      return G_SOURCE_REMOVE;
+    }, m_loop);
+  }
+  g_unix_signal_add(SIGHUP, +[](gpointer data) -> gboolean {
+    auto& daemon = *static_cast<Daemon*>(data);
+    request("*", "reload");
+    (void)daemon;
+    return G_SOURCE_CONTINUE;
+  }, this);
+  appendLog({0, "", "info", "", std::format("daemon started (pid {})", getpid())});
+  load();
+  readRequests(); // requests left while it was not running
+  g_main_loop_run(m_loop);
+  unload();
+  m_status.pid = 0;
+  for (auto& [name, pair] : m_status.pairs) {
+    if (pair.state == "syncing" || pair.state == "waiting") {
+      pair.state = "idle";
+    }
+  }
+  writeStatus(m_status);
+  appendLog({0, "", "info", "", "daemon stopped"});
+  g_main_loop_unref(m_loop);
+  return 0;
+}
+
+} // namespace
+
+int runDaemon() {
+  Daemon daemon;
+  return daemon.run();
+}
+
+} // namespace navette

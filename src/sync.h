@@ -38,6 +38,8 @@ class WebDav final : public Remote {
 public:
   WebDav(std::string url, std::string user, std::string password, Filter include);
   std::vector<RemoteFile> list() override;
+  // Asks the server about the folder itself: throws when the login or the address is wrong.
+  void check();
   std::string get(const std::string& path, std::string& etag) override;
   std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) override;
   void remove(const std::string& path, const std::string& ifMatch) override;

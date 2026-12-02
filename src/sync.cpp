@@ -445,6 +445,18 @@ std::vector<RemoteFile> WebDav::list() {
   return out;
 }
 
+void WebDav::check() {
+  static constexpr std::string_view query =
+      R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>)";
+  const auto response = request("PROPFIND", {}, query, {"Depth: 0", "Content-Type: application/xml; charset=utf-8"});
+  if (response.status == 404) {
+    throw std::runtime_error("The server has no folder at that address.");
+  }
+  if (response.status != 207) {
+    throw std::runtime_error(std::format("The server answered {} instead of listing the folder.", response.status));
+  }
+}
+
 std::string WebDav::get(const std::string& path, std::string& etag) {
   auto response = request("GET", path, {}, {});
   if (response.status != 200) {

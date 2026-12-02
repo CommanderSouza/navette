@@ -80,12 +80,31 @@ std::string askPassword(const std::string& prompt) {
   return password;
 }
 
-void login(const Pair& pair) {
-  const auto password = askPassword(std::format("Password for {} at {} (an app password works best): ",
-                                                pair.user.empty() ? std::string("the server") : pair.user,
-                                                pair.remote));
+bool login(const Pair& pair) {
+  auto password = askPassword(std::format("Password for {} at {} (an app password works best; paste with "
+                                          "Ctrl+Shift+V): ",
+                                          pair.user.empty() ? std::string("the server") : pair.user, pair.remote));
+  while (!password.empty() && (password.back() == ' ' || password.back() == '\r')) {
+    password.pop_back();
+  }
+  if (password.empty()) {
+    std::println(stderr, "Nothing was entered; the password was not changed.");
+    return false;
+  }
   storePassword(pair, password);
-  std::println("Saved in the keyring.");
+  // Count characters, not bytes, and never show the password itself.
+  const auto characters = g_utf8_strlen(password.c_str(), static_cast<gssize>(password.size()));
+  std::println("Saved {} characters in the keyring. Checking with the server…", characters);
+  try {
+    sync::WebDav remote(pair.remote, pair.user, password, [&pair](std::string_view path) { return included(pair, path); });
+    remote.check();
+    std::println("The server accepted it.");
+    return true;
+  } catch (const std::exception& error) {
+    std::println(stderr, "{}", error.what());
+    std::println(stderr, "Try again with: navette login {}", pair.name);
+    return false;
+  }
 }
 
 int printStatus(const Config& config) {
@@ -237,7 +256,9 @@ int main(int argc, char* argv[]) {
       return 0;
     }
     if (command == "login" && args.size() >= 2) {
-      login(need(args[1]));
+      if (!login(need(args[1]))) {
+        return 1;
+      }
       request(args[1], "sync");
       return 0;
     }

@@ -14,6 +14,7 @@
 #include <format>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <print>
 #include <thread>
 #include <utility>
@@ -30,8 +31,19 @@ struct Result {
   sync::Report report;
 };
 
+// Progress shared by a running sync with the main loop, which copies it into status.json.
+struct Live {
+  std::mutex mutex;
+  std::size_t done = 0;
+  std::size_t total = 0;
+  std::string current;
+  bool changed = false;
+};
+
 // One folder pair: its watches, timers and the sync running for it.
 struct Worker {
+  std::shared_ptr<Live> live = std::make_shared<Live>();
+  guint liveSource = 0;
   Pair pair;
   int fd = -1;
   guint ioSource = 0;
@@ -189,11 +201,41 @@ void Daemon::startSync(Worker& worker) {
   setState(worker.pair.name, "syncing");
   const auto password = loadPassword(worker.pair).value_or(std::string{});
   const bool force = std::exchange(worker.force, false);
-  worker.thread = std::thread([this, pair = worker.pair, password, force] {
+  // A few times a second, the progress goes into status.json for `navette status` and the TUI.
+  struct Ticket {
+    Daemon* daemon;
+    std::string name;
+  };
+  worker.liveSource = g_timeout_add_full(G_PRIORITY_DEFAULT, 400, +[](gpointer data) -> gboolean {
+    auto* ticket = static_cast<Ticket*>(data);
+    auto* target = ticket->daemon->find(ticket->name);
+    if (!target) {
+      return G_SOURCE_REMOVE;
+    }
+    std::lock_guard lock(target->live->mutex);
+    if (target->live->changed) {
+      target->live->changed = false;
+      auto& status = ticket->daemon->m_status.pairs[ticket->name];
+      status.done = target->live->done;
+      status.total = target->live->total;
+      status.current = target->live->current;
+      ticket->daemon->m_status.updated = now();
+      writeStatus(ticket->daemon->m_status);
+    }
+    return G_SOURCE_CONTINUE;
+  }, new Ticket{this, worker.pair.name}, +[](gpointer data) { delete static_cast<Ticket*>(data); });
+  worker.thread = std::thread([this, pair = worker.pair, password, force, live = worker.live] {
     const auto filter = [pair](std::string_view path) { return included(pair, path); };
     sync::WebDav remote(pair.remote, pair.user, password, filter);
-    auto report = sync::run(pair.local, pairState(pair.name), remote,
-                            {.include = filter, .allowMassDelete = force, .trashToDesktop = true});
+    sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true};
+    options.progress = [live](const sync::Progress& progress) {
+      std::lock_guard lock(live->mutex);
+      live->done = progress.done;
+      live->total = progress.total;
+      live->current = progress.path;
+      live->changed = true;
+    };
+    auto report = sync::run(pair.local, pairState(pair.name), remote, options);
     struct Delivery {
       Daemon* daemon;
       std::string name;
@@ -211,7 +253,14 @@ void Daemon::startSync(Worker& worker) {
 
 void Daemon::finishSync(Worker& worker, sync::Report report) {
   worker.running = false;
+  if (worker.liveSource) {
+    g_source_remove(worker.liveSource);
+    worker.liveSource = 0;
+  }
   auto& status = m_status.pairs[worker.pair.name];
+  status.done = 0;
+  status.total = 0;
+  status.current.clear();
   status.lastRun = now();
   status.uploaded = report.uploaded;
   status.downloaded = report.downloaded;
@@ -222,7 +271,10 @@ void Daemon::finishSync(Worker& worker, sync::Report report) {
     status.lastSync = status.lastRun;
   }
   for (const auto& event : report.events) {
-    appendLog({0, worker.pair.name, sync::kindName(event.kind), event.path, event.detail});
+    // Transfers say whether the file is new or changed, for colours in log and TUI.
+    const bool transfer = event.kind == sync::Event::Kind::Upload || event.kind == sync::Event::Kind::Download;
+    appendLog({0, worker.pair.name, sync::kindName(event.kind), event.path,
+               transfer && event.detail.empty() ? std::string(event.created ? "new" : "edit") : event.detail});
   }
   const int changes = report.uploaded + report.downloaded + report.deletedHere + report.deletedThere + report.merged;
   if (changes > 0 || !report.error.empty()) {
@@ -295,7 +347,7 @@ void Daemon::load() {
 
 void Daemon::unload() {
   for (auto& worker : m_workers) {
-    for (const guint source : {worker->ioSource, worker->debounce, worker->periodic}) {
+    for (const guint source : {worker->ioSource, worker->debounce, worker->periodic, worker->liveSource}) {
       if (source) {
         g_source_remove(source);
       }

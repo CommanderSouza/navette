@@ -12,7 +12,7 @@ configure_file(output: 'navette_config.h', configuration: conf)
 
 core_deps = [dependency('glib-2.0'), dependency('gio-2.0'), dependency('json-glib-1.0'), dependency('libcurl'),
   dependency('libsecret-1'), dependency('tomlplusplus')]
-core_lib = static_library('navette-core', ['src/sync.cpp', 'src/config.cpp', 'src/journal.cpp'],
+core_lib = static_library('navette-core', ['src/sync.cpp', 'src/config.cpp', 'src/journal.cpp', 'src/term.cpp'],
   dependencies: core_deps)
 core_dep = declare_dependency(link_with: core_lib, include_directories: include_directories('src'),
   dependencies: core_deps)

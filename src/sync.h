@@ -67,6 +67,17 @@ struct Event {
   Kind kind;
   std::string path;
   std::string detail;
+  bool created = false; // a new file on the receiving side (not a changed one)
+};
+
+// Where a run is, for progress bars: listing both sides, then file `done` of `total`.
+struct Progress {
+  enum class Phase { Listing, Working, Done };
+  Phase phase = Phase::Listing;
+  std::size_t done = 0;
+  std::size_t total = 0;
+  std::string path;              // the file being worked on
+  const Event* event = nullptr;  // the action just finished, if any
 };
 
 struct Report {
@@ -85,6 +96,7 @@ struct Options {
   bool allowMassDelete = false; // otherwise more than a quarter of the files (and over 5) stops the run
   bool trashToDesktop = true;   // files deleted on the server go to the desktop Trash
   bool dryRun = false;          // only report what would happen; change nothing on either side
+  std::function<void(const Progress&)> progress; // optional
 };
 
 std::string sha256(std::string_view data);

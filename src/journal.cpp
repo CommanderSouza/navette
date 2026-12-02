@@ -82,6 +82,9 @@ Status readStatus() {
         pair.downloaded = static_cast<int>(json_object_get_int_member_with_default(item, "downloaded", 0));
         pair.deleted = static_cast<int>(json_object_get_int_member_with_default(item, "deleted", 0));
         pair.conflicts = static_cast<int>(json_object_get_int_member_with_default(item, "conflicts", 0));
+        pair.done = static_cast<std::size_t>(json_object_get_int_member_with_default(item, "done", 0));
+        pair.total = static_cast<std::size_t>(json_object_get_int_member_with_default(item, "total", 0));
+        pair.current = json_object_get_string_member_with_default(item, "current", "");
         status.pairs[name] = pair;
       }
       g_list_free(names);
@@ -105,6 +108,9 @@ void writeStatus(const Status& status) {
     json_object_set_int_member(item, "downloaded", pair.downloaded);
     json_object_set_int_member(item, "deleted", pair.deleted);
     json_object_set_int_member(item, "conflicts", pair.conflicts);
+    json_object_set_int_member(item, "done", static_cast<gint64>(pair.done));
+    json_object_set_int_member(item, "total", static_cast<gint64>(pair.total));
+    json_object_set_string_member(item, "current", pair.current.c_str());
     json_object_set_object_member(pairs, name.c_str(), item);
   }
   JsonObject* object = json_object_new();

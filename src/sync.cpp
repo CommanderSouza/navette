@@ -523,6 +523,12 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
   const bool allowMassDelete = options.allowMassDelete;
   Report report;
   try {
+    const auto tell = [&options](Progress progress) {
+      if (options.progress) {
+        options.progress(progress);
+      }
+    };
+    tell({});
     const auto stateFile = stateDir / "state.json";
     const auto baseDir = stateDir / "base";
     auto state = loadState(stateFile);
@@ -606,8 +612,14 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       // The plan as events: what a real run would do, before it looks inside changed files.
       for (const auto& [path, step] : plan) {
         switch (step) {
-        case Step::Upload: report.events.push_back({Event::Kind::Upload, path, "would upload"}); ++report.uploaded; break;
-        case Step::Download: report.events.push_back({Event::Kind::Download, path, "would download"}); ++report.downloaded; break;
+        case Step::Upload:
+          report.events.push_back({Event::Kind::Upload, path, "would upload", !there.contains(path)});
+          ++report.uploaded;
+          break;
+        case Step::Download:
+          report.events.push_back({Event::Kind::Download, path, "would download", !local.contains(path)});
+          ++report.downloaded;
+          break;
         case Step::DeleteHere: report.events.push_back({Event::Kind::DeletedHere, path, "would delete here"}); ++report.deletedHere; break;
         case Step::DeleteThere: report.events.push_back({Event::Kind::DeletedThere, path, "would delete on the server"}); ++report.deletedThere; break;
         case Step::Both:
@@ -618,6 +630,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         default: break;
         }
       }
+      tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
       return report;
     }
     const auto saveBase = [&](const std::string& path, std::string_view text) {
@@ -628,7 +641,10 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         fs::remove(baseDir / path, ignored);
       }
     };
+    std::size_t done = 0;
     for (const auto& [path, step] : plan) {
+      tell({.phase = Progress::Phase::Working, .done = done, .total = plan.size(), .path = path});
+      const auto eventsBefore = report.events.size();
       try {
         const auto file = vault / path;
         switch (step) {
@@ -641,17 +657,18 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           state[path] = {sha256(data), etag};
           saveBase(path, data);
           ++report.uploaded;
-          report.events.push_back({Event::Kind::Upload, path, {}});
+          report.events.push_back({Event::Kind::Upload, path, {}, r == there.end()});
           break;
         }
         case Step::Download: {
           std::string etag;
+          const bool created = !fs::exists(file, error);
           const auto data = remote.get(path, etag);
           writeFile(file, data);
           state[path] = {sha256(data), etag.empty() ? there[path].etag : etag};
           saveBase(path, data);
           ++report.downloaded;
-          report.events.push_back({Event::Kind::Download, path, {}});
+          report.events.push_back({Event::Kind::Download, path, {}, created});
           break;
         }
         case Step::DeleteHere: {
@@ -724,8 +741,12 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           report.error = failure.what(); // keep going; the rest may still sync
         }
       }
+      ++done;
+      tell({.phase = Progress::Phase::Working, .done = done, .total = plan.size(), .path = path,
+            .event = report.events.size() > eventsBefore ? &report.events.back() : nullptr});
     }
     saveState(stateFile, state);
+    tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
   } catch (const std::exception& failure) {
     report.error = failure.what();
   }

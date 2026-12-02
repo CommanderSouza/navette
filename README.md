@@ -40,6 +40,11 @@ navette remove NAME                      forget a pair; files stay on both sides
 navette daemon                           what the service runs
 ```
 
+Output is coloured with the terminal's own palette (so it follows a theme such as Noctalia's):
+green for new files, yellow for edits, red for deletions, magenta for merges. `navette sync`
+shows each file as it moves and a progress bar with the count and time; `navette status` shows
+the bar for a pair the daemon is syncing. `NO_COLOR` turns colours off.
+
 Start the service with `systemctl --user enable --now navette`. Without it, `navette sync`
 runs the sync in the terminal and prints what it did.
 

@@ -3,12 +3,14 @@
 #include "journal.h"
 #include "navette_config.h"
 #include "sync.h"
+#include "term.h"
 #include "tui.h"
 
 #include <glib.h>
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <clocale>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 #include <print>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -107,67 +110,210 @@ bool login(const Pair& pair) {
   }
 }
 
+std::string shortUrl(const std::string& url) {
+  auto out = url;
+  for (const char* scheme : {"https://", "http://"}) {
+    if (out.starts_with(scheme)) {
+      out.erase(0, std::string_view(scheme).size());
+    }
+  }
+  if (const auto dav = out.find("/remote.php/dav/files/"); dav != std::string::npos) {
+    out = out.substr(0, dav) + " › " + out.substr(dav + 22); // Nextcloud: server › user/folder
+  }
+  while (out.ends_with('/')) {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string home(const fs::path& path) {
+  const std::string root = g_get_home_dir();
+  auto text = path.string();
+  return text.starts_with(root) ? "~" + text.substr(root.size()) : text;
+}
+
+void header(const Status& status) {
+  const bool running = daemonRunning(status);
+  std::println("{} {}  {}", term::paint("navette", term::Blue, term::Bold), term::paint(NAVETTE_VERSION, term::Grey),
+               running ? term::paint("● ", term::Green) + term::paint(std::format("daemon running · pid {}", status.pid), term::Soft)
+                       : term::paint("○ ", term::Red) + term::paint("daemon stopped", term::Soft) + "  "
+                             + term::paint("systemctl --user enable --now navette", term::Grey));
+}
+
 int printStatus(const Config& config) {
   const auto status = readStatus();
-  const bool running = daemonRunning(status);
   const auto paused = readPaused();
-  std::println("Daemon: {}", running ? std::format("running (pid {})", status.pid)
-                                     : "not running — systemctl --user enable --now navette");
+  header(status);
   if (config.pairs.empty()) {
-    std::println("No pairs yet. Add one with: navette add NAME LOCAL URL --user USER");
+    std::println("\n  No pairs yet. Add one with {}", term::paint("navette add NAME DIR URL --user USER", term::Blue));
     return 0;
   }
   for (const auto& pair : config.pairs) {
     const auto it = status.pairs.find(pair.name);
     const auto state = paused.contains(pair.name) ? std::string("paused")
-                       : it == status.pairs.end() ? std::string("unknown")
+                       : it == status.pairs.end() ? std::string("waiting")
                                                   : it->second.state;
-    std::println("\n{}  [{}]  last sync {}", pair.name, state, it == status.pairs.end() ? "never" : ago(it->second.lastSync));
-    std::println("  {} ⇄ {}", pair.local.string(), pair.remote);
-    if (it != status.pairs.end() && !it->second.lastError.empty()) {
-      std::println("  error: {}", it->second.lastError);
+    const auto [glyph, colour, word] =
+        state == "idle"      ? std::tuple{"●", term::Green, std::string("synced")}
+        : state == "syncing" ? std::tuple{"◌", term::Yellow, std::string("syncing")}
+        : state == "paused"  ? std::tuple{"‖", term::Grey, std::string("paused")}
+        : state == "error"   ? std::tuple{"✗", term::Red, std::string("error")}
+                             : std::tuple{"…", term::Grey, std::string("waiting")};
+    std::println("\n  {} {}  {}  {}", term::paint(glyph, colour), term::paint(pair.name, term::Bold),
+                 term::paint(word, colour),
+                 term::paint(it == status.pairs.end() ? "never synced" : "last sync " + ago(it->second.lastSync),
+                             term::Grey));
+    std::println("    {} {} {}", term::paint(home(pair.local), term::Blue), term::paint("⇄", term::Magenta),
+                 term::paint(shortUrl(pair.remote), term::Cyan));
+    if (it == status.pairs.end()) {
+      continue;
+    }
+    const auto& s = it->second;
+    if (state == "syncing" && s.total > 0) {
+      std::println("    {} {}/{}  {}", term::bar(s.done, s.total, 24), s.done, s.total,
+                   term::path(s.current, term::columns() - 46));
+    } else if (s.lastRun) {
+      std::println("    {}", term::paint(std::format("last run: ↓ {}  ↑ {}  ✗ {}  ! {}", s.downloaded, s.uploaded,
+                                                     s.deleted, s.conflicts),
+                                         term::Grey));
+    }
+    if (!s.lastError.empty()) {
+      std::println("    {}", term::paint(s.lastError, term::Red));
     }
   }
   return 0;
 }
 
-// Without the daemon, `sync` runs here and prints what it did.
+std::string eventLine(const std::string& kind, bool created, const std::string& path, const std::string& detail) {
+  const int room = term::columns() - 14;
+  std::string line = "  " + term::badge(kind, created) + " " + term::path(path, room);
+  const bool plainDetail = detail.empty() || detail.starts_with("would ") || detail == "new" || detail == "edit";
+  if (!plainDetail) {
+    line += term::paint("  " + detail, kind == "error" ? term::Red : term::Grey);
+  }
+  return line;
+}
+
+// Without the daemon, `sync` runs here: each file as it is done, and a bar while it works.
 int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   const auto filter = [&pair](std::string_view path) { return included(pair, path); };
   sync::WebDav remote(pair.remote, pair.user, loadPassword(pair).value_or(""), filter);
+  const bool live = term::colour();
+  const auto started = std::chrono::steady_clock::now();
+  const auto elapsed = [&started] {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  };
+  std::println("{} {} {}", term::paint(dryRun ? "Preview" : "Syncing", term::Blue, term::Bold),
+               term::paint(pair.name, term::Bold),
+               term::paint(dryRun ? "· nothing is changed" : "· " + home(pair.local) + " ⇄ " + shortUrl(pair.remote),
+                           term::Grey));
+  const auto clearLine = [live] {
+    if (live) {
+      std::print("\r\x1b[2K");
+    }
+  };
+  sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true, .dryRun = dryRun};
+  options.progress = [&](const sync::Progress& progress) {
+    if (progress.event && !dryRun) {
+      clearLine();
+      const auto& event = *progress.event;
+      std::println("{}", eventLine(sync::kindName(event.kind), event.created, event.path, event.detail));
+      appendLog({0, pair.name, sync::kindName(event.kind), event.path,
+                 event.detail.empty() && (event.kind == sync::Event::Kind::Upload
+                                          || event.kind == sync::Event::Kind::Download)
+                     ? std::string(event.created ? "new" : "edit")
+                     : event.detail});
+    }
+    if (!live) {
+      return;
+    }
+    clearLine();
+    if (progress.phase == sync::Progress::Phase::Listing) {
+      std::print("  {} {}", term::paint("◌", term::Yellow), term::paint("listing files on both sides…", term::Soft));
+    } else if (progress.phase == sync::Progress::Phase::Working && !dryRun) {
+      const auto status = std::format(" {}/{} · {}", progress.done, progress.total, term::duration(elapsed()));
+      const int room = term::columns() - 30 - static_cast<int>(status.size());
+      std::print("  {}{}  {}", term::bar(progress.done, progress.total, 24), term::paint(status, term::Soft),
+                 term::path(progress.path, room));
+    }
+    std::fflush(stdout);
+  };
+  const auto report = sync::run(pair.local, pairState(pair.name), remote, options);
+  clearLine();
   if (dryRun) {
-    std::println("What a sync of {} would do (nothing is changed):", pair.name);
-  } else {
-    std::println("Syncing {}…", pair.name);
-  }
-  const auto report = sync::run(pair.local, pairState(pair.name), remote,
-                                {.include = filter, .allowMassDelete = force, .trashToDesktop = true, .dryRun = dryRun});
-  for (const auto& event : report.events) {
-    std::println("  {:<13} {}{}", sync::kindName(event.kind), event.path, event.detail.empty() ? "" : " — " + event.detail);
-    if (!dryRun) {
-      appendLog({0, pair.name, sync::kindName(event.kind), event.path, event.detail});
+    for (const auto& event : report.events) {
+      std::println("{}", eventLine(sync::kindName(event.kind), event.created, event.path,
+                                   event.kind == sync::Event::Kind::Merged ? event.detail : std::string{}));
     }
   }
   if (!report.error.empty()) {
-    std::println(stderr, "{}: {}", pair.name, report.error);
-    appendLog({0, pair.name, "error", "", report.error});
+    std::println("\n  {} {}", term::paint("✗", term::Red, term::Bold), term::paint(report.error, term::Red));
+    if (!dryRun) {
+      appendLog({0, pair.name, "error", "", report.error});
+    }
     return 1;
   }
-  if (dryRun) {
-    std::println("{}: would upload {}, download {}, delete {}; {} on both sides to compare", pair.name, report.uploaded,
-                 report.downloaded, report.deletedHere + report.deletedThere,
-                 report.events.size() - static_cast<std::size_t>(report.uploaded + report.downloaded + report.deletedHere
-                                                                + report.deletedThere));
-    return 0;
+  int created = 0;
+  int changed = 0;
+  int up = 0;
+  for (const auto& event : report.events) {
+    if (event.kind == sync::Event::Kind::Download) {
+      ++(event.created ? created : changed);
+    } else if (event.kind == sync::Event::Kind::Upload) {
+      ++up;
+    }
   }
-  std::println("{}: {} up, {} down, {} deleted, {} merged, {} conflicts", pair.name, report.uploaded,
-               report.downloaded, report.deletedHere + report.deletedThere, report.merged, report.conflicts);
+  const int deleted = report.deletedHere + report.deletedThere;
+  if (!dryRun) {
+    // Without the daemon, status.json still learns about this run.
+    auto status = readStatus();
+    auto& entry = status.pairs[pair.name];
+    entry.lastRun = entry.lastSync = now();
+    entry.uploaded = report.uploaded;
+    entry.downloaded = report.downloaded;
+    entry.deleted = deleted;
+    entry.conflicts = report.conflicts;
+    entry.lastError.clear();
+    if (entry.state != "syncing") {
+      entry.state = "idle";
+    }
+    status.updated = now();
+    writeStatus(status);
+  }
+  const int both = static_cast<int>(std::ranges::count(report.events, sync::Event::Kind::Merged, &sync::Event::kind));
+  std::println("\n  {} {}  {}  {}  {}  {}{}", term::paint(dryRun ? "would" : "done", term::Bold),
+               term::paint(std::format("↓ {} new", created), created ? term::Green : term::Grey),
+               term::paint(std::format("{} edit", changed), changed ? term::Yellow : term::Grey),
+               term::paint(std::format("↑ {}", up), up ? term::Blue : term::Grey),
+               term::paint(std::format("✗ {}", deleted), deleted ? term::Red : term::Grey),
+               term::paint(std::format("⇄ {}", dryRun ? both : report.merged + report.conflicts),
+                           (dryRun ? both : report.merged + report.conflicts) ? term::Magenta : term::Grey),
+               dryRun ? "" : term::paint(std::format("  · {}", term::duration(elapsed())), term::Grey));
   return 0;
+}
+
+void printEntry(const LogEntry& entry, bool withPair) {
+  const auto time = static_cast<std::time_t>(entry.time);
+  std::tm local{};
+  localtime_r(&time, &local);
+  auto line = term::paint(std::format("{:02}-{:02} {:02}:{:02}", local.tm_mon + 1, local.tm_mday, local.tm_hour,
+                                      local.tm_min),
+                          term::Grey);
+  if (withPair) {
+    line += "  " + term::paint(std::format("{:<8}", entry.pair.empty() ? "navette" : entry.pair), term::Magenta);
+  }
+  if (entry.path.empty()) {
+    line += "  " + term::badge(entry.kind, false) + " "
+            + term::paint(entry.message, entry.kind == "error" ? term::Red : term::Soft);
+  } else {
+    line += eventLine(entry.kind, entry.message == "new", entry.path, entry.message);
+  }
+  std::println("{}", line);
 }
 
 int followLog(const std::optional<std::string>& pair, std::size_t count, bool follow) {
   for (const auto& entry : readLog(count, pair)) {
-    std::println("{}", formatEntry(entry, !pair));
+    printEntry(entry, !pair);
   }
   if (!follow) {
     return 0;
@@ -179,7 +325,7 @@ int followLog(const std::optional<std::string>& pair, std::size_t count, bool fo
   while (true) {
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
     for (const auto& entry : readLogSince(offset, pair)) {
-      std::println("{}", formatEntry(entry, !pair));
+      printEntry(entry, !pair);
     }
     std::fflush(stdout);
   }

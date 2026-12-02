@@ -23,6 +23,9 @@ struct PairStatus {
   int downloaded = 0;
   int deleted = 0;
   int conflicts = 0;
+  std::size_t done = 0;       // while syncing: file `done` of `total`, now on `current`
+  std::size_t total = 0;
+  std::string current;
 };
 
 struct Status {

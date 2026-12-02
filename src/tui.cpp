@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "journal.h"
+#include "navette_config.h"
 
 #include <ncurses.h>
 
@@ -11,34 +12,46 @@
 #include <format>
 #include <string>
 
+// Drawn like lazygit in the user's theme: the terminal's 16 colours come from Noctalia, so blue
+// is the primary (focused borders), magenta the secondary (other borders), and the selected row
+// sits on the palette's muted grey.
+
 namespace navette {
 namespace {
 
-enum Colour : short { Ok = 1, Busy, Bad, Accent, Merge, Down, Dim };
+enum Ink : short { Default = 0, Red = 1, Green, Yellow, Blue, Magenta, Cyan, Soft, Grey };
+constexpr short selectedOffset = 20; // pair N + offset: the same ink on the selection background
 
-struct Mark {
-  const char* glyph;
-  short colour;
-};
-
-Mark stateMark(const std::string& state) {
-  if (state == "idle") return {"●", Ok};
-  if (state == "syncing") return {"◌", Busy};
-  if (state == "waiting") return {"…", Dim};
-  if (state == "paused") return {"‖", Dim};
-  if (state == "error") return {"✗", Bad};
-  return {"?", Dim};
+void ink(Ink colour, bool selected = false, attr_t extra = 0) {
+  attrset(static_cast<attr_t>(COLOR_PAIR(colour + (selected ? selectedOffset : 0))) | extra);
 }
 
-Mark kindMark(const std::string& kind) {
-  if (kind == "upload") return {"↑", Accent};
-  if (kind == "download") return {"↓", Down};
-  if (kind == "deleted-here" || kind == "deleted-there") return {"✗", Bad};
-  if (kind == "merged") return {"⇄", Merge};
-  if (kind == "conflict") return {"!", Busy};
-  if (kind == "error") return {"✗", Bad};
-  if (kind == "sync") return {"✓", Ok};
-  return {"·", Dim};
+void text(int y, int x, const std::string& value, Ink colour = Default, bool selected = false, attr_t extra = 0) {
+  ink(colour, selected, extra);
+  mvaddstr(y, x, value.c_str());
+  attrset(A_NORMAL);
+}
+
+// Columns of a UTF-8 string (one per character: enough for these symbols).
+int columnsOf(const std::string& value) {
+  int count = 0;
+  for (const unsigned char c : value) {
+    count += (c & 0xC0) != 0x80;
+  }
+  return count;
+}
+
+std::string fit(const std::string& value, int width, bool keepEnd = false) {
+  if (width <= 0) return {};
+  if (columnsOf(value) <= width) return value;
+  // Cut on character boundaries; paths keep their end, where the name is.
+  std::vector<std::size_t> starts;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if ((static_cast<unsigned char>(value[i]) & 0xC0) != 0x80) starts.push_back(i);
+  }
+  const auto keep = static_cast<std::size_t>(width - 1);
+  if (keepEnd) return "…" + value.substr(starts[starts.size() - keep]);
+  return value.substr(0, starts[keep]) + "…";
 }
 
 std::string ago(std::int64_t time) {
@@ -57,25 +70,17 @@ std::string clock(std::int64_t time) {
   return std::format("{:02}-{:02} {:02}:{:02}", local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min);
 }
 
-// Text cut to fit `width` columns (by bytes, adjusted to whole UTF-8 characters).
-std::string fit(const std::string& text, int width) {
-  if (width <= 0) return {};
-  int columns = 0;
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const auto c = static_cast<unsigned char>(text[i]);
-    const std::size_t step = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-    if (columns + 1 > width) {
-      return text.substr(0, i);
-    }
-    i += step;
-    ++columns;
-  }
-  return text;
+std::string home(const std::filesystem::path& path) {
+  const std::string root = getenv("HOME") ? getenv("HOME") : "";
+  auto value = path.string();
+  return !root.empty() && value.starts_with(root) ? "~" + value.substr(root.size()) : value;
 }
 
-void frame(int y, int x, int height, int width, const std::string& title, bool focused) {
-  attron(COLOR_PAIR(focused ? Accent : Dim));
+// A panel frame: "┌[1]─Title───┐", focused in blue and bold, otherwise magenta.
+void frame(int y, int x, int height, int width, int number, const std::string& title, bool focused,
+           const std::string& counter = {}) {
+  const Ink colour = focused ? Blue : Magenta;
+  ink(colour, false, focused ? A_BOLD : 0);
   mvhline(y, x + 1, ACS_HLINE, width - 2);
   mvhline(y + height - 1, x + 1, ACS_HLINE, width - 2);
   mvvline(y + 1, x, ACS_VLINE, height - 2);
@@ -84,10 +89,43 @@ void frame(int y, int x, int height, int width, const std::string& title, bool f
   mvaddch(y, x + width - 1, ACS_URCORNER);
   mvaddch(y + height - 1, x, ACS_LLCORNER);
   mvaddch(y + height - 1, x + width - 1, ACS_LRCORNER);
-  attroff(COLOR_PAIR(focused ? Accent : Dim));
-  attron(A_BOLD | COLOR_PAIR(focused ? Accent : 0));
-  mvaddstr(y, x + 2, (" " + title + " ").c_str());
-  attroff(A_BOLD | COLOR_PAIR(focused ? Accent : 0));
+  mvaddstr(y, x + 1, std::format("[{}]", number).c_str());
+  mvaddch(y, x + 4, ACS_HLINE);
+  mvaddstr(y, x + 5, fit(title, width - 8).c_str());
+  if (!counter.empty()) {
+    mvaddstr(y + height - 1, x + width - 2 - columnsOf(counter), counter.c_str());
+  }
+  attrset(A_NORMAL);
+}
+
+// "Folder/Sub/" grey, "name" bold: the file name stands out.
+void pathAt(int y, int x, const std::string& path, int width, bool selected = false) {
+  const auto shown = fit(path, width, true);
+  const auto slash = shown.rfind('/');
+  if (slash == std::string::npos) {
+    text(y, x, shown, Default, selected, A_BOLD);
+    return;
+  }
+  text(y, x, shown.substr(0, slash + 1), Grey, selected);
+  text(y, x + columnsOf(shown.substr(0, slash + 1)), shown.substr(slash + 1), Default, selected, A_BOLD);
+}
+
+struct Badge {
+  const char* glyph;
+  const char* word;
+  Ink colour;
+};
+
+Badge badgeFor(const LogEntry& entry) {
+  const bool created = entry.message == "new";
+  if (entry.kind == "download") return {"↓", created ? "new" : "edit", created ? Green : Yellow};
+  if (entry.kind == "upload") return {"↑", created ? "new" : "edit", created ? Green : Yellow};
+  if (entry.kind == "deleted-here" || entry.kind == "deleted-there") return {"✗", "del", Red};
+  if (entry.kind == "merged") return {"⇄", "merge", Magenta};
+  if (entry.kind == "conflict") return {"!", "both", Yellow};
+  if (entry.kind == "error") return {"✗", "error", Red};
+  if (entry.kind == "sync") return {"✓", "sync", Green};
+  return {"·", "info", Grey};
 }
 
 class Tui {
@@ -99,7 +137,11 @@ private:
   void draw();
   void key(int ch);
   const Pair* selected() const;
-  void notice(std::string text) { m_notice = std::move(text); m_noticeUntil = now() + 4; }
+  std::string stateOf(const Pair& pair) const;
+  void notice(std::string value) {
+    m_notice = std::move(value);
+    m_noticeUntil = now() + 4;
+  }
 
   Config m_config;
   std::string m_configError;
@@ -107,6 +149,7 @@ private:
   std::set<std::string> m_paused;
   std::deque<LogEntry> m_log;
   std::uintmax_t m_logOffset = 0;
+  bool m_logLoaded = false;
   std::size_t m_selected = 0;
   bool m_activityFocused = false;
   bool m_allActivity = false;
@@ -121,6 +164,12 @@ const Pair* Tui::selected() const {
   return m_selected < m_config.pairs.size() ? &m_config.pairs[m_selected] : nullptr;
 }
 
+std::string Tui::stateOf(const Pair& pair) const {
+  if (m_paused.contains(pair.name)) return "paused";
+  const auto it = m_status.pairs.find(pair.name);
+  return it == m_status.pairs.end() ? "waiting" : it->second.state;
+}
+
 void Tui::reload() {
   try {
     m_config = loadConfig();
@@ -130,13 +179,14 @@ void Tui::reload() {
   }
   m_status = readStatus();
   m_paused = readPaused();
-  if (m_logOffset == 0) {
+  if (!m_logLoaded) {
     for (auto& entry : readLog(2000)) {
       m_log.push_back(std::move(entry));
     }
     std::error_code error;
     const auto file = stateDir() / "log.jsonl";
-    m_logOffset = std::filesystem::exists(file, error) ? std::filesystem::file_size(file, error) : 1;
+    m_logOffset = std::filesystem::exists(file, error) ? std::filesystem::file_size(file, error) : 0;
+    m_logLoaded = true;
   } else {
     for (auto& entry : readLogSince(m_logOffset)) {
       m_log.push_back(std::move(entry));
@@ -155,143 +205,197 @@ void Tui::draw() {
   int rows = 0;
   int cols = 0;
   getmaxyx(stdscr, rows, cols);
-  if (rows < 10 || cols < 50) {
-    mvaddstr(0, 0, "The terminal is too small for navette tui.");
+  if (rows < 12 || cols < 60) {
+    text(0, 0, "Make the terminal larger for navette tui.", Yellow);
     return;
   }
-  // Title bar.
+  const int left = std::clamp(cols * 36 / 100, 36, 64);
+  const int right = cols - left;
+  const int body = rows - 1;
   const bool running = daemonRunning(m_status);
-  attron(A_REVERSE);
-  mvhline(0, 0, ' ', cols);
-  mvaddstr(0, 1, " Navette ");
-  const auto daemon = running ? std::format("daemon running · pid {}", m_status.pid)
-                              : std::string("daemon not running — systemctl --user enable --now navette");
-  mvaddstr(0, 11, fit(daemon, cols - 12).c_str());
-  attroff(A_REVERSE);
 
-  const int left = std::clamp(cols * 38 / 100, 34, 60);
-  const int body = rows - 2;
-  const int pairsHeight = std::clamp(static_cast<int>(m_config.pairs.size()) + 2, 4, body / 2);
+  // [1] Status: the daemon, like lazygit's repository line.
+  frame(0, 0, 3, left, 1, "Status", false);
+  if (running) {
+    text(1, 2, "✓", Green);
+    text(1, 4, "navette", Default, false, A_BOLD);
+    text(1, 12, fit(std::format("→ running · pid {}", m_status.pid), left - 14), Soft);
+  } else {
+    text(1, 2, "✗", Red);
+    text(1, 4, "navette", Default, false, A_BOLD);
+    text(1, 12, fit("→ stopped: systemctl --user start navette", left - 14), Yellow);
+  }
 
-  // Pairs.
-  frame(1, 0, pairsHeight, left, "Pairs", !m_activityFocused);
+  // [2] Pairs.
+  const int pairsTop = 3;
+  const int pairsHeight = std::clamp(static_cast<int>(m_config.pairs.size()) + 2, 4, (body - 3) / 2);
+  frame(pairsTop, 0, pairsHeight, left, 2, "Pairs", !m_activityFocused,
+        m_config.pairs.empty() ? "" : std::format("{} of {}", m_selected + 1, m_config.pairs.size()));
   if (m_config.pairs.empty()) {
-    attron(COLOR_PAIR(Dim));
-    mvaddstr(2, 2, fit("No pairs: navette add NAME DIR URL", left - 4).c_str());
-    attroff(COLOR_PAIR(Dim));
+    text(pairsTop + 1, 2, fit("navette add NAME DIR URL --user USER", left - 4), Soft);
   }
   for (std::size_t i = 0; i < m_config.pairs.size() && static_cast<int>(i) < pairsHeight - 2; ++i) {
     const auto& pair = m_config.pairs[i];
-    const auto it = m_status.pairs.find(pair.name);
-    const auto state = m_paused.contains(pair.name) ? std::string("paused")
-                       : it == m_status.pairs.end() ? std::string("waiting")
-                                                    : it->second.state;
-    const auto mark = stateMark(state);
-    const int y = 2 + static_cast<int>(i);
-    if (i == m_selected) {
-      attron(A_REVERSE);
+    const auto state = stateOf(pair);
+    const bool chosen = i == m_selected;
+    const int y = pairsTop + 1 + static_cast<int>(i);
+    if (chosen) {
+      ink(Default, true);
       mvhline(y, 1, ' ', left - 2);
     }
-    attron(COLOR_PAIR(mark.colour));
-    mvaddstr(y, 2, mark.glyph);
-    attroff(COLOR_PAIR(mark.colour));
-    mvaddstr(y, 4, fit(pair.name, left - 18).c_str());
-    const auto when = it == m_status.pairs.end() ? std::string("never") : ago(it->second.lastSync);
-    mvaddstr(y, left - 2 - static_cast<int>(when.size()), when.c_str());
-    if (i == m_selected) {
-      attroff(A_REVERSE);
-    }
+    const auto [glyph, colour] = state == "idle"      ? std::pair{"●", Green}
+                                 : state == "syncing" ? std::pair{"◌", Yellow}
+                                 : state == "error"   ? std::pair{"✗", Red}
+                                 : state == "paused"  ? std::pair{"‖", Grey}
+                                                      : std::pair{"…", Grey};
+    text(y, 2, glyph, colour, chosen);
+    text(y, 4, fit(pair.name, left - 20), Default, chosen, chosen ? A_BOLD : 0);
+    const auto it = m_status.pairs.find(pair.name);
+    std::string side = state == "syncing" && it != m_status.pairs.end() && it->second.total
+                           ? std::format("{}/{}", it->second.done, it->second.total)
+                           : state == "paused" ? "paused"
+                           : it == m_status.pairs.end() ? "never"
+                                                        : ago(it->second.lastSync);
+    text(y, left - 2 - columnsOf(side), side, state == "syncing" ? Yellow : Soft, chosen);
   }
 
-  // Details of the selected pair.
-  const int detailsTop = 1 + pairsHeight;
-  const int detailsHeight = body - pairsHeight;
-  frame(detailsTop, 0, detailsHeight, left, "Details", false);
+  // [3] Details of the selected pair, with a live bar while it syncs.
+  const int detailsTop = pairsTop + pairsHeight;
+  const int detailsHeight = body - detailsTop;
+  frame(detailsTop, 0, detailsHeight, left, 3, "Details", false);
   if (const auto* pair = selected()) {
     const auto it = m_status.pairs.find(pair->name);
     int y = detailsTop + 1;
-    const auto line = [&](const std::string& label, const std::string& value, short colour = 0) {
-      if (y >= detailsTop + detailsHeight - 1) return;
-      attron(COLOR_PAIR(Dim));
-      mvaddstr(y, 2, label.c_str());
-      attroff(COLOR_PAIR(Dim));
-      if (colour) attron(COLOR_PAIR(colour));
-      mvaddstr(y, 12, fit(value, left - 14).c_str());
-      if (colour) attroff(COLOR_PAIR(colour));
+    const int limit = detailsTop + detailsHeight - 1;
+    const auto line = [&](const std::string& label, const std::string& value, Ink colour = Default) {
+      if (y >= limit) return;
+      text(y, 2, label, Grey);
+      text(y, 11, fit(value, left - 13), colour);
       ++y;
     };
-    line("Local", pair->local.string());
-    line("Server", pair->remote);
-    line("User", pair->user.empty() ? "—" : pair->user);
-    line("Checks", std::format("every {} s, and on every change", pair->interval));
-    line("Hidden", pair->hidden ? "synced" : "skipped");
+    line("local", home(pair->local), Blue);
+    line("server", pair->remote, Cyan);
+    line("user", pair->user.empty() ? "—" : pair->user);
+    line("checks", std::format("every {}s · and on change", pair->interval), Soft);
+    line("hidden", pair->hidden ? "synced" : "left out", Soft);
     if (!pair->ignore.empty()) {
       std::string patterns;
-      for (const auto& pattern : pair->ignore) patterns += (patterns.empty() ? "" : ", ") + pattern;
-      line("Ignore", patterns);
+      for (const auto& pattern : pair->ignore) patterns += (patterns.empty() ? "" : " ") + pattern;
+      line("ignore", patterns, Soft);
     }
     if (it != m_status.pairs.end()) {
       const auto& s = it->second;
-      line("Last run", s.lastRun ? clock(s.lastRun) : "—");
-      line("Changes", std::format("{} up · {} down · {} deleted · {} conflicts", s.uploaded, s.downloaded, s.deleted,
-                                  s.conflicts));
-      if (!s.lastError.empty()) {
-        // The error wraps over the remaining lines.
+      ++y;
+      if (s.state == "syncing" && s.total > 0 && y + 1 < limit) {
+        const int cells = left - 16;
+        const auto filled = static_cast<int>(static_cast<double>(s.done) / static_cast<double>(s.total) * cells);
+        std::string full;
+        std::string empty;
+        for (int i = 0; i < cells; ++i) (i < filled ? full : empty) += i < filled ? "█" : "░";
+        text(y, 2, full, Blue);
+        text(y, 2 + filled, empty, Grey);
+        text(y, 3 + cells, std::format("{}/{}", s.done, s.total), Soft);
+        ++y;
+        if (y < limit) {
+          pathAt(y, 2, s.current, left - 4);
+          ++y;
+        }
+      } else if (s.lastRun) {
+        line("last run", clock(s.lastRun), Soft);
+        if (y < limit) {
+          int x = 11;
+          const auto part = [&](const std::string& value, Ink colour) {
+            text(y, x, value, colour);
+            x += columnsOf(value) + 2;
+          };
+          text(y, 2, "changes", Grey);
+          part(std::format("↓{}", s.downloaded), s.downloaded ? Cyan : Grey);
+          part(std::format("↑{}", s.uploaded), s.uploaded ? Blue : Grey);
+          part(std::format("✗{}", s.deleted), s.deleted ? Red : Grey);
+          part(std::format("!{}", s.conflicts), s.conflicts ? Yellow : Grey);
+          ++y;
+        }
+      }
+      if (!s.lastError.empty() && y < limit) {
+        ++y;
+        // The error wraps over the lines left.
         std::string rest = s.lastError;
-        line("Error", rest, Bad);
+        while (!rest.empty() && y < limit) {
+          const auto piece = fit(rest, left - 4);
+          text(y++, 2, piece, Red);
+          rest = rest.size() > piece.size() && !piece.ends_with("…") ? rest.substr(piece.size())
+                 : piece.ends_with("…") ? rest.substr(piece.size() - 3) : std::string{};
+        }
       }
     }
   }
   if (!m_configError.empty()) {
-    attron(COLOR_PAIR(Bad));
-    mvaddstr(detailsTop + detailsHeight - 2, 2, fit("Config: " + m_configError, left - 4).c_str());
-    attroff(COLOR_PAIR(Bad));
+    text(detailsTop + detailsHeight - 2, 2, fit("config: " + m_configError, left - 4), Red);
   }
 
-  // Activity: newest first, for the selected pair or all of them.
-  const int right = cols - left;
+  // [4] Activity, newest first.
   const auto* pair = selected();
   const bool all = m_allActivity || !pair;
-  frame(1, left, body, right, all ? "Activity · all pairs" : "Activity · " + pair->name, m_activityFocused);
   std::vector<const LogEntry*> shown;
   for (auto it = m_log.rbegin(); it != m_log.rend(); ++it) {
-    if (all || it->pair == pair->name) {
-      shown.push_back(&*it);
-    }
+    if (all || it->pair == pair->name) shown.push_back(&*it);
   }
   const int capacity = body - 2;
   m_scroll = std::clamp(m_scroll, 0, std::max(0, static_cast<int>(shown.size()) - capacity));
+  frame(0, left, body, right, 4, all ? "Activity - all pairs" : "Activity - " + pair->name, m_activityFocused,
+        shown.empty() ? "" : std::format("{} of {}", m_scroll + 1, shown.size()));
   for (int row = 0; row < capacity && m_scroll + row < static_cast<int>(shown.size()); ++row) {
     const auto& entry = *shown[static_cast<std::size_t>(m_scroll + row)];
-    const auto mark = kindMark(entry.kind);
-    const int y = 2 + row;
-    attron(COLOR_PAIR(Dim));
-    mvaddstr(y, left + 2, clock(entry.time).c_str());
-    attroff(COLOR_PAIR(Dim));
-    attron(COLOR_PAIR(mark.colour) | A_BOLD);
-    mvaddstr(y, left + 15, mark.glyph);
-    attroff(COLOR_PAIR(mark.colour) | A_BOLD);
-    std::string text = all && !entry.pair.empty() ? entry.pair + "  " : "";
-    text += entry.path.empty() ? entry.message : entry.path + (entry.message.empty() ? "" : "  — " + entry.message);
-    if (entry.kind == "error") attron(COLOR_PAIR(Bad));
-    mvaddstr(y, left + 17, fit(text, right - 19).c_str());
-    if (entry.kind == "error") attroff(COLOR_PAIR(Bad));
+    const auto badge = badgeFor(entry);
+    const int y = 1 + row;
+    int x = left + 2;
+    text(y, x, clock(entry.time), Grey);
+    x += 13;
+    if (all) {
+      text(y, x, fit(entry.pair.empty() ? "navette" : entry.pair, 8), Magenta);
+      x += 9;
+    }
+    text(y, x, badge.glyph, badge.colour, false, A_BOLD);
+    text(y, x + 2, badge.word, badge.colour);
+    x += 8;
+    const int room = left + right - 2 - x;
+    if (entry.path.empty()) {
+      text(y, x, fit(entry.message, room), entry.kind == "error" ? Red : Soft);
+    } else {
+      pathAt(y, x, entry.path, room);
+      if (entry.message != "new" && entry.message != "edit" && !entry.message.empty()) {
+        const int used = columnsOf(fit(entry.path, room, true));
+        text(y, x + used + 2, fit(entry.message, room - used - 2), entry.kind == "error" ? Red : Grey);
+      }
+    }
   }
   if (shown.empty()) {
-    attron(COLOR_PAIR(Dim));
-    mvaddstr(2, left + 2, "Nothing yet. Changes show here as they sync.");
-    attroff(COLOR_PAIR(Dim));
+    text(1, left + 2, "Nothing yet. Each change shows here as it syncs.", Soft);
   }
 
-  // Keys, or a notice.
-  attron(A_REVERSE);
-  mvhline(rows - 1, 0, ' ', cols);
-  const auto hint = m_confirmForce ? std::string(" Force sync may delete many files on one side. Press y to go ahead, any key to cancel ")
-                    : now() < m_noticeUntil ? " " + m_notice
-                                            : std::string(" ↑↓ select  tab panel  s sync  S sync all  p pause/resume  "
-                                                          "f force  a all/one  r reload  q quit");
-  mvaddstr(rows - 1, 0, fit(hint, cols).c_str());
-  attroff(A_REVERSE);
+  // Key hints, lazygit style: "Action: key | …", the version on the right.
+  if (m_confirmForce) {
+    text(rows - 1, 0, fit(" Force sync may delete many files on one side. y to go ahead, any other key to cancel.", cols), Yellow, false, A_BOLD);
+  } else if (now() < m_noticeUntil) {
+    text(rows - 1, 1, fit(m_notice, cols - 2), Green);
+  } else {
+    int x = 1;
+    const std::pair<const char*, const char*> hints[] = {{"Sync", "s"},  {"Sync all", "S"}, {"Pause", "p"},
+                                                         {"Force", "f"}, {"All pairs", "a"}, {"Panel", "tab"},
+                                                         {"Reload", "r"}, {"Quit", "q"}};
+    for (const auto& [action, keyName] : hints) {
+      const auto piece = std::format("{}: ", action);
+      if (x + columnsOf(piece) + 6 > cols - 16) break;
+      text(rows - 1, x, piece, Blue);
+      x += columnsOf(piece);
+      text(rows - 1, x, keyName, Blue, false, A_BOLD);
+      x += columnsOf(keyName);
+      text(rows - 1, x, " | ", Grey);
+      x += 3;
+    }
+    const auto version = std::format("navette {}", NAVETTE_VERSION);
+    text(rows - 1, cols - 1 - columnsOf(version), version, Magenta);
+  }
 }
 
 void Tui::key(int ch) {
@@ -307,7 +411,8 @@ void Tui::key(int ch) {
   switch (ch) {
   case 'q':
   case 27: m_quit = true; break;
-  case '\t': m_activityFocused = !m_activityFocused; break;
+  case '\t':
+  case KEY_BTAB: m_activityFocused = !m_activityFocused; break;
   case KEY_UP:
   case 'k':
     if (m_activityFocused) {
@@ -331,12 +436,12 @@ void Tui::key(int ch) {
   case 's':
     if (pair) {
       request(pair->name, "sync");
-      notice("Sync asked for " + pair->name + (daemonRunning(m_status) ? "." : " (start the daemon to run it)."));
+      notice("✓ Sync asked for " + pair->name + (daemonRunning(m_status) ? "." : " (start the daemon to run it)."));
     }
     break;
   case 'S':
     request("*", "sync");
-    notice("Sync asked for every pair.");
+    notice("✓ Sync asked for every pair.");
     break;
   case 'f':
     if (pair) m_confirmForce = true;
@@ -357,7 +462,7 @@ void Tui::key(int ch) {
     break;
   case 'r':
     request("*", "reload");
-    notice("Asked the daemon to reload the config.");
+    notice("✓ Asked the daemon to reload the config.");
     break;
   default: break;
   }
@@ -373,25 +478,24 @@ int Tui::run() {
   if (has_colors()) {
     start_color();
     use_default_colors();
-    init_pair(Ok, COLOR_GREEN, -1);
-    init_pair(Busy, COLOR_YELLOW, -1);
-    init_pair(Bad, COLOR_RED, -1);
-    init_pair(Accent, COLOR_CYAN, -1);
-    init_pair(Merge, COLOR_MAGENTA, -1);
-    init_pair(Down, COLOR_BLUE, -1);
-    init_pair(Dim, 8, -1); // bright black: grey on most palettes
+    // The terminal's own colours: Noctalia's palette in the user's kitty.
+    const short inks[] = {COLOR_RED, COLOR_GREEN, COLOR_YELLOW, COLOR_BLUE, COLOR_MAGENTA, COLOR_CYAN, COLOR_WHITE, 8};
+    const short selection = COLORS >= 16 ? 0 : COLOR_BLACK; // a muted row under the selection
+    for (short i = 0; i < 8; ++i) {
+      init_pair(static_cast<short>(i + 1), inks[i], -1);
+      init_pair(static_cast<short>(i + 1 + selectedOffset), inks[i], COLORS >= 16 ? 8 : selection);
+    }
+    init_pair(selectedOffset, -1, COLORS >= 16 ? 8 : selection);
   }
-  timeout(1000); // redraw at least every second
+  timeout(500); // live progress
   reload();
   while (!m_quit) {
     draw();
     wrefresh(stdscr);
     const int ch = getch();
-    if (ch == ERR || ch == KEY_RESIZE) {
-      reload();
-      continue;
+    if (ch != ERR && ch != KEY_RESIZE) {
+      key(ch);
     }
-    key(ch);
     reload();
   }
   endwin();

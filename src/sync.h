@@ -37,6 +37,13 @@ public:
 class WebDav final : public Remote {
 public:
   WebDav(std::string url, std::string user, std::string password, Filter include);
+  ~WebDav() override;
+  WebDav(const WebDav&) = delete;
+  WebDav& operator=(const WebDav&) = delete;
+  // Remember the listing in `file` and, on Nextcloud (whose folder ETags change whenever
+  // anything inside changes), only look inside folders whose ETag moved: a quiet check is
+  // one request instead of one per folder.
+  void useListingCache(std::filesystem::path file);
   std::vector<RemoteFile> list() override;
   // Asks the server about the folder itself: throws when the login or the address is wrong.
   void check();
@@ -59,6 +66,8 @@ private:
   std::string m_user;
   std::string m_password;
   Filter m_include;
+  void* m_curl = nullptr; // one connection for every request of a run
+  std::filesystem::path m_cacheFile;
 };
 
 // One file action, for the log.

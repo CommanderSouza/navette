@@ -20,6 +20,10 @@ what it is doing. Part of the Noctalia family of apps, without a graphical windo
 - A file deleted on one side is deleted on the other; locally it goes to the desktop Trash.
   If one run would delete more than a quarter of the files, it stops and waits for
   `navette sync --force NAME`.
+- Checks are cheap: an unchanged local file (same size and change time) is not read again,
+  one connection serves a whole run, and on Nextcloud, whose folder ETags change whenever
+  anything inside changes, only folders that changed are listed again; a quiet check is a
+  single request.
 - Hidden files and folders are left out unless the pair sets `hidden = true`; editor leftovers
   (`*~`, `*.swp`, `*.part`) always are, plus the pair's `ignore` patterns.
 - Passwords stay in the keyring (Secret Service). Use an app password where the server has
@@ -45,8 +49,8 @@ green for new files, yellow for edits, red for deletions, magenta for merges. `n
 shows each file as it moves and a progress bar with the count and time; `navette status` shows
 the bar for a pair the daemon is syncing. `NO_COLOR` turns colours off.
 
-Start the service with `systemctl --user enable --now navette`. Without it, `navette sync`
-runs the sync in the terminal and prints what it did.
+Start the service with `systemctl --user enable --now navette`. With it running, `navette sync
+NAME` asks the daemon and follows its run live; without it, the sync runs in the terminal.
 
 In `navette tui`: ↑↓ or j/k select a pair, Tab moves to the activity, `s` syncs the pair, `S`
 all of them, `p` pauses or resumes, `f` forces a sync past the mass-delete guard, `a` shows

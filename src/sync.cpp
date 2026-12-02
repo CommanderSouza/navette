@@ -10,6 +10,7 @@
 #include <ctime>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -95,7 +96,19 @@ std::vector<int> matchLines(const std::vector<std::string_view>& base, const std
 struct Entry {
   std::string hash;
   std::string etag;
+  std::int64_t size = -1;  // size and change time of the local file when it was hashed,
+  std::int64_t mtime = 0;  // so an untouched file is not read again
 };
+
+std::pair<std::int64_t, std::int64_t> stamp(const fs::path& file) {
+  std::error_code error;
+  const auto size = static_cast<std::int64_t>(fs::file_size(file, error));
+  if (error) {
+    return {-1, 0};
+  }
+  const auto time = fs::last_write_time(file, error).time_since_epoch().count();
+  return {size, static_cast<std::int64_t>(time)};
+}
 
 std::map<std::string, Entry> loadState(const fs::path& file) {
   std::map<std::string, Entry> out;
@@ -110,7 +123,9 @@ std::map<std::string, Entry> loadState(const fs::path& file) {
       const char* path = static_cast<const char*>(it->data);
       JsonObject* item = json_object_get_object_member(files, path);
       out[path] = {json_object_get_string_member_with_default(item, "hash", ""),
-                   json_object_get_string_member_with_default(item, "etag", "")};
+                   json_object_get_string_member_with_default(item, "etag", ""),
+                   json_object_get_int_member_with_default(item, "size", -1),
+                   json_object_get_int_member_with_default(item, "mtime", 0)};
     }
     g_list_free(members);
   }
@@ -124,6 +139,8 @@ void saveState(const fs::path& file, const std::map<std::string, Entry>& state) 
     JsonObject* item = json_object_new();
     json_object_set_string_member(item, "hash", entry.hash.c_str());
     json_object_set_string_member(item, "etag", entry.etag.c_str());
+    json_object_set_int_member(item, "size", entry.size);
+    json_object_set_int_member(item, "mtime", entry.mtime);
     json_object_set_object_member(files, path.c_str(), item);
   }
   JsonObject* object = json_object_new();
@@ -332,6 +349,19 @@ WebDav::WebDav(std::string url, std::string user, std::string password, Filter i
   g_free(decoded);
 }
 
+WebDav::~WebDav() {
+  if (m_curl) {
+    curl_easy_cleanup(static_cast<CURL*>(m_curl));
+  }
+}
+
+void WebDav::useListingCache(fs::path file) {
+  // Only Nextcloud is known to change a folder's ETag when anything below it changes.
+  if (m_url.find("/remote.php/") != std::string::npos) {
+    m_cacheFile = std::move(file);
+  }
+}
+
 std::string WebDav::urlFor(const std::string& path) const {
   std::string out = m_url;
   std::size_t start = 0;
@@ -352,10 +382,14 @@ std::string WebDav::urlFor(const std::string& path) const {
 
 WebDav::Response WebDav::request(const std::string& method, const std::string& path, std::string_view body,
                                  const std::vector<std::string>& headers) {
-  CURL* curl = curl_easy_init();
+  if (!m_curl) {
+    m_curl = curl_easy_init();
+  }
+  auto* curl = static_cast<CURL*>(m_curl);
   if (!curl) {
     throw std::runtime_error("Could not start a network request.");
   }
+  curl_easy_reset(curl); // options go, the open connection stays
   Response response;
   const auto url = path.empty() ? m_url : urlFor(path);
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -386,7 +420,6 @@ WebDav::Response WebDav::request(const std::string& method, const std::string& p
   const CURLcode code = curl_easy_perform(curl);
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
   curl_slist_free_all(list);
-  curl_easy_cleanup(curl);
   if (code != CURLE_OK) {
     throw std::runtime_error(std::format("Could not reach the server: {}", curl_easy_strerror(code)));
   }
@@ -397,16 +430,112 @@ WebDav::Response WebDav::request(const std::string& method, const std::string& p
   return response;
 }
 
+namespace {
+
+// What one folder held at the last listing: its ETag, its files and its subfolders' ETags.
+struct FolderListing {
+  std::string etag;
+  std::vector<RemoteFile> files;
+  std::vector<std::pair<std::string, std::string>> folders; // path, etag
+};
+
+std::map<std::string, FolderListing> loadListing(const fs::path& file) {
+  std::map<std::string, FolderListing> out;
+  JsonParser* parser = json_parser_new();
+  if (!file.empty() && json_parser_load_from_file(parser, file.c_str(), nullptr)) {
+    JsonNode* root = json_parser_get_root(parser);
+    JsonObject* object = root && JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
+    GList* names = object ? json_object_get_members(object) : nullptr;
+    for (GList* it = names; it; it = it->next) {
+      const char* folder = static_cast<const char*>(it->data);
+      JsonObject* entry = json_object_get_object_member(object, folder);
+      FolderListing listing{json_object_get_string_member_with_default(entry, "etag", ""), {}, {}};
+      JsonArray* files = json_object_get_array_member(entry, "files");
+      for (guint i = 0; files && i < json_array_get_length(files); ++i) {
+        JsonObject* f = json_array_get_object_element(files, i);
+        listing.files.push_back({json_object_get_string_member_with_default(f, "path", ""),
+                                 json_object_get_string_member_with_default(f, "etag", ""),
+                                 json_object_get_int_member_with_default(f, "size", 0)});
+      }
+      JsonArray* folders = json_object_get_array_member(entry, "folders");
+      for (guint i = 0; folders && i < json_array_get_length(folders); ++i) {
+        JsonObject* f = json_array_get_object_element(folders, i);
+        listing.folders.emplace_back(json_object_get_string_member_with_default(f, "path", ""),
+                                     json_object_get_string_member_with_default(f, "etag", ""));
+      }
+      out[folder] = std::move(listing);
+    }
+    g_list_free(names);
+  }
+  g_object_unref(parser);
+  return out;
+}
+
+void saveListing(const fs::path& file, const std::map<std::string, FolderListing>& listing) {
+  JsonObject* object = json_object_new();
+  for (const auto& [folder, entry] : listing) {
+    JsonObject* item = json_object_new();
+    json_object_set_string_member(item, "etag", entry.etag.c_str());
+    JsonArray* files = json_array_new();
+    for (const auto& f : entry.files) {
+      JsonObject* o = json_object_new();
+      json_object_set_string_member(o, "path", f.path.c_str());
+      json_object_set_string_member(o, "etag", f.etag.c_str());
+      json_object_set_int_member(o, "size", f.size);
+      json_array_add_object_element(files, o);
+    }
+    json_object_set_array_member(item, "files", files);
+    JsonArray* folders = json_array_new();
+    for (const auto& [path, etag] : entry.folders) {
+      JsonObject* o = json_object_new();
+      json_object_set_string_member(o, "path", path.c_str());
+      json_object_set_string_member(o, "etag", etag.c_str());
+      json_array_add_object_element(folders, o);
+    }
+    json_object_set_array_member(item, "folders", folders);
+    json_object_set_object_member(object, folder.c_str(), item);
+  }
+  JsonNode* root = json_node_new(JSON_NODE_OBJECT);
+  json_node_take_object(root, object);
+  JsonGenerator* generator = json_generator_new();
+  json_generator_set_root(generator, root);
+  gsize length = 0;
+  gchar* text = json_generator_to_data(generator, &length);
+  writeFile(file, std::string_view(text, length));
+  g_free(text);
+  g_object_unref(generator);
+  json_node_unref(root);
+}
+
+} // namespace
+
 std::vector<RemoteFile> WebDav::list() {
   static constexpr std::string_view query =
       R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>)"
       R"(<d:getcontentlength/></d:prop></d:propfind>)";
+  const auto previous = loadListing(m_cacheFile);
+  std::map<std::string, FolderListing> current;
   std::vector<RemoteFile> out;
-  std::vector<std::string> folders{""};
+  // A folder whose ETag did not move is taken whole from the last listing, subfolders included.
+  std::function<void(const std::string&)> reuse = [&](const std::string& folder) {
+    const auto& entry = previous.at(folder);
+    current[folder] = entry;
+    out.insert(out.end(), entry.files.begin(), entry.files.end());
+    for (const auto& [sub, etag] : entry.folders) {
+      if (previous.contains(sub)) {
+        reuse(sub);
+      }
+    }
+  };
   // Depth 1, folder by folder: servers like Nextcloud refuse "infinity".
+  std::vector<std::pair<std::string, std::string>> folders{{"", ""}};
   while (!folders.empty()) {
-    const auto folder = folders.back();
+    const auto [folder, knownEtag] = folders.back();
     folders.pop_back();
+    if (!knownEtag.empty() && previous.contains(folder) && previous.at(folder).etag == knownEtag) {
+      reuse(folder);
+      continue;
+    }
     const auto response = request("PROPFIND", folder.empty() ? std::string{} : folder + "/", query,
                                   {"Depth: 1", "Content-Type: application/xml; charset=utf-8"});
     if (response.status == 404 && folder.empty()) {
@@ -415,6 +544,7 @@ std::vector<RemoteFile> WebDav::list() {
     if (response.status != 207) {
       throw std::runtime_error(std::format("The server answered {} when listing files.", response.status));
     }
+    FolderListing listing;
     for (const auto& item : parseMultistatus(response.body)) {
       // hrefs may be absolute URLs or paths, escaped; make them relative to the folder.
       auto href = item.href;
@@ -432,15 +562,25 @@ std::vector<RemoteFile> WebDav::list() {
       while (path.ends_with('/')) {
         path.pop_back();
       }
-      if (path.empty() || path == folder || !m_include(item.folder ? path + "/" : path)) {
+      if (path == folder) {
+        listing.etag = item.etag; // the folder itself
+        continue;
+      }
+      if (path.empty() || !m_include(item.folder ? path + "/" : path)) {
         continue;
       }
       if (item.folder) {
-        folders.push_back(path);
+        listing.folders.emplace_back(path, item.etag);
+        folders.emplace_back(path, item.etag);
       } else {
+        listing.files.push_back({path, item.etag, item.size});
         out.push_back({path, item.etag, item.size});
       }
     }
+    current[folder] = std::move(listing);
+  }
+  if (!m_cacheFile.empty()) {
+    saveListing(m_cacheFile, current);
   }
   return out;
 }
@@ -530,6 +670,12 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     };
     tell({});
     const auto stateFile = stateDir / "state.json";
+    const auto withStamp = [](const fs::path& file, Entry entry) {
+      const auto [size, mtime] = stamp(file);
+      entry.size = size;
+      entry.mtime = mtime;
+      return entry;
+    };
     const auto baseDir = stateDir / "base";
     auto state = loadState(stateFile);
 
@@ -549,7 +695,13 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         continue;
       }
       if (it->is_regular_file() && static_cast<std::int64_t>(it->file_size()) <= maxFileSize) {
-        local[relative] = sha256(readFile(it->path()));
+        // Same size and change time as when last hashed: the hash still holds.
+        const auto [size, mtime] = stamp(it->path());
+        const auto known = state.find(relative);
+        local[relative] = known != state.end() && known->second.size == size && known->second.mtime == mtime
+                                  && !known->second.hash.empty()
+                              ? known->second.hash
+                              : sha256(readFile(it->path()));
       }
     }
     std::map<std::string, RemoteFile> there;
@@ -654,7 +806,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           const auto r = there.find(path);
           const auto etag = remote.put(path, data, r != there.end() ? r->second.etag : std::string{});
           (void)s;
-          state[path] = {sha256(data), etag};
+          state[path] = withStamp(vault / path, {sha256(data), etag});
           saveBase(path, data);
           ++report.uploaded;
           report.events.push_back({Event::Kind::Upload, path, {}, r == there.end()});
@@ -665,7 +817,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           const bool created = !fs::exists(file, error);
           const auto data = remote.get(path, etag);
           writeFile(file, data);
-          state[path] = {sha256(data), etag.empty() ? there[path].etag : etag};
+          state[path] = withStamp(vault / path, {sha256(data), etag.empty() ? there[path].etag : etag});
           saveBase(path, data);
           ++report.downloaded;
           report.events.push_back({Event::Kind::Download, path, {}, created});
@@ -706,7 +858,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
             etag = there[path].etag;
           }
           if (mine == theirs) {
-            state[path] = {sha256(mine), etag};
+            state[path] = withStamp(vault / path, {sha256(mine), etag});
             saveBase(path, mine);
             break;
           }
@@ -717,7 +869,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           if (merged) {
             writeFile(file, *merged);
             const auto newEtag = remote.put(path, *merged, etag);
-            state[path] = {sha256(*merged), newEtag};
+            state[path] = withStamp(vault / path, {sha256(*merged), newEtag});
             saveBase(path, *merged);
             ++report.merged;
             report.events.push_back({Event::Kind::Merged, path, "changed on both sides, merged"});
@@ -727,7 +879,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
             writeFile(vault / copy, theirs);
             report.events.push_back({Event::Kind::Conflict, path, "server version kept as " + copy});
             const auto newEtag = remote.put(path, mine, etag);
-            state[path] = {sha256(mine), newEtag};
+            state[path] = withStamp(vault / path, {sha256(mine), newEtag});
             saveBase(path, mine);
             ++report.conflicts;
           }

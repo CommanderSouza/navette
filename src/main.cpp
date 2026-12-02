@@ -198,6 +198,7 @@ std::string eventLine(const std::string& kind, bool created, const std::string& 
 int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   const auto filter = [&pair](std::string_view path) { return included(pair, path); };
   sync::WebDav remote(pair.remote, pair.user, loadPassword(pair).value_or(""), filter);
+  remote.useListingCache(pairState(pair.name) / "listing.json");
   const bool live = term::colour();
   const auto started = std::chrono::steady_clock::now();
   const auto elapsed = [&started] {
@@ -290,6 +291,66 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
                            (dryRun ? both : report.merged + report.conflicts) ? term::Magenta : term::Grey),
                dryRun ? "" : term::paint(std::format("  · {}", term::duration(elapsed())), term::Grey));
   return 0;
+}
+
+// With the daemon running, `sync NAME` asks it and then shows its run as if it ran here.
+int followDaemon(const std::string& name) {
+  std::error_code error;
+  const auto file = stateDir() / "log.jsonl";
+  std::uintmax_t offset = fs::exists(file, error) ? fs::file_size(file, error) : 0;
+  const auto asked = now();
+  const auto started = std::chrono::steady_clock::now();
+  const bool live = term::colour();
+  std::println("{} {} {}", term::paint("Syncing", term::Blue, term::Bold), term::paint(name, term::Bold),
+               term::paint("· by the daemon (Ctrl+C stops watching, not the sync)", term::Grey));
+  bool seenRun = false;
+  while (true) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    const auto status = readStatus();
+    const auto it = status.pairs.find(name);
+    if (live) {
+      std::print("\r\x1b[2K");
+    }
+    for (const auto& entry : readLogSince(offset, name)) {
+      if (!entry.path.empty()) {
+        std::println("{}", eventLine(entry.kind, entry.message == "new", entry.path, entry.message));
+      } else if (entry.kind == "error") {
+        std::println("  {} {}", term::badge("error", false), term::paint(entry.message, term::Red));
+      }
+    }
+    if (it == status.pairs.end() || !daemonRunning(status)) {
+      std::println("  {}", term::paint("The daemon stopped.", term::Red));
+      return 1;
+    }
+    const auto& s = it->second;
+    seenRun |= s.state == "syncing";
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    if (s.state != "syncing" && (seenRun || s.lastRun >= asked) && s.lastRun >= asked - 1) {
+      if (!s.lastError.empty()) {
+        std::println("\n  {} {}", term::paint("✗", term::Red, term::Bold), term::paint(s.lastError, term::Red));
+        return 1;
+      }
+      std::println("\n  {} {}  {}  {}  {}  {}", term::paint("done", term::Bold),
+                   term::paint(std::format("↓ {}", s.downloaded), s.downloaded ? term::Cyan : term::Grey),
+                   term::paint(std::format("↑ {}", s.uploaded), s.uploaded ? term::Blue : term::Grey),
+                   term::paint(std::format("✗ {}", s.deleted), s.deleted ? term::Red : term::Grey),
+                   term::paint(std::format("! {}", s.conflicts), s.conflicts ? term::Yellow : term::Grey),
+                   term::paint(std::format("· {}", term::duration(elapsed)), term::Grey));
+      return 0;
+    }
+    if (live) {
+      if (s.state == "syncing" && s.total > 0) {
+        const auto progress = std::format(" {}/{} · {}", s.done, s.total, term::duration(elapsed));
+        std::print("  {}{}  {}", term::bar(s.done, s.total, 24), term::paint(progress, term::Soft),
+                   term::path(s.current, term::columns() - 30 - static_cast<int>(progress.size())));
+      } else {
+        std::print("  {} {}", term::paint("◌", term::Yellow),
+                   term::paint(s.state == "syncing" ? "listing files on both sides…" : "waiting for the daemon…",
+                               term::Soft));
+      }
+      std::fflush(stdout);
+    }
+  }
 }
 
 void printEntry(const LogEntry& entry, bool withPair) {
@@ -425,8 +486,11 @@ int main(int argc, char* argv[]) {
       }
       if (daemonRunning(readStatus())) {
         request(name.value_or("*"), force ? "force" : "sync");
-        std::println("Asked the daemon to sync {}.", name.value_or("every pair"));
-        return 0;
+        if (!name) {
+          std::println("{} {}", term::paint("✓", term::Green), "Asked the daemon to sync every pair.");
+          return 0;
+        }
+        return followDaemon(*name);
       }
       int result = 0;
       for (const auto& pair : config.pairs) {

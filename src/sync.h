@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -31,6 +32,10 @@ public:
   // Creates or replaces a file and returns its new ETag; empty `ifMatch` means create only.
   virtual std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) = 0;
   virtual void remove(const std::string& path, const std::string& ifMatch) = 0;
+  // Streamed transfers, for files of any size: straight to and from disk. They return the new
+  // ETag. The defaults go through get and put in memory.
+  virtual std::string getFile(const std::string& path, const std::filesystem::path& target);
+  virtual std::string putFile(const std::string& path, const std::filesystem::path& source, const std::string& ifMatch);
 };
 
 // WebDAV over libcurl, e.g. https://cloud.example/remote.php/dav/files/USER/Folder
@@ -50,6 +55,8 @@ public:
   std::string get(const std::string& path, std::string& etag) override;
   std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) override;
   void remove(const std::string& path, const std::string& ifMatch) override;
+  std::string getFile(const std::string& path, const std::filesystem::path& target) override;
+  std::string putFile(const std::string& path, const std::filesystem::path& source, const std::string& ifMatch) override;
 
 private:
   struct Response {
@@ -58,7 +65,8 @@ private:
     std::string etag;
   };
   Response request(const std::string& method, const std::string& path, std::string_view body,
-                   const std::vector<std::string>& headers);
+                   const std::vector<std::string>& headers, std::FILE* download = nullptr,
+                   std::FILE* upload = nullptr, std::int64_t uploadSize = 0);
   std::string urlFor(const std::string& path) const;
   void makeFolders(const std::string& path);
   std::string m_url;

@@ -5,6 +5,7 @@
 #include <json-glib/json-glib.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -20,7 +21,7 @@ namespace fs = std::filesystem;
 namespace navette::sync {
 namespace {
 
-constexpr std::int64_t maxFileSize = 50LL * 1024 * 1024;
+constexpr std::int64_t textLimit = 2LL * 1024 * 1024; // bigger files are never merged, so no base copy
 
 std::string readFile(const fs::path& path) {
   gchar* data = nullptr;
@@ -42,6 +43,32 @@ void writeFile(const fs::path& path, std::string_view data) {
     g_clear_error(&error);
     throw std::runtime_error(message);
   }
+}
+
+// SHA-256 of a file read in pieces, so a large file never sits in memory.
+std::string sha256File(const fs::path& path) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (!file) {
+    throw std::runtime_error("could not read " + path.string());
+  }
+  GChecksum* checksum = g_checksum_new(G_CHECKSUM_SHA256);
+  std::array<unsigned char, 65536> buffer{};
+  std::size_t count = 0;
+  while ((count = std::fread(buffer.data(), 1, buffer.size(), file)) > 0) {
+    g_checksum_update(checksum, buffer.data(), static_cast<gssize>(count));
+  }
+  std::fclose(file);
+  std::string out = g_checksum_get_string(checksum);
+  g_checksum_free(checksum);
+  return out;
+}
+
+std::size_t toFile(char* data, std::size_t size, std::size_t count, void* file) {
+  return std::fwrite(data, size, count, static_cast<std::FILE*>(file)) * size;
+}
+
+std::size_t fromFile(char* data, std::size_t size, std::size_t count, void* file) {
+  return std::fread(data, size, count, static_cast<std::FILE*>(file));
 }
 
 std::string cleanEtag(std::string etag) {
@@ -381,7 +408,8 @@ std::string WebDav::urlFor(const std::string& path) const {
 }
 
 WebDav::Response WebDav::request(const std::string& method, const std::string& path, std::string_view body,
-                                 const std::vector<std::string>& headers) {
+                                 const std::vector<std::string>& headers, std::FILE* download, std::FILE* upload,
+                                 std::int64_t uploadSize) {
   if (!m_curl) {
     m_curl = curl_easy_init();
   }
@@ -399,13 +427,29 @@ WebDav::Response WebDav::request(const std::string& method, const std::string& p
   curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "Navette");
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+  if (download || upload) {
+    // Large files take as long as they take; give up only when nothing moves for a minute.
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+  } else {
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+  }
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &collect);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+  if (download) {
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &toFile);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, download);
+  } else {
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &collect);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+  }
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &header);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &response.etag);
-  if (method == "PUT" || method == "PROPFIND") {
+  if (upload) {
+    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(curl, CURLOPT_READFUNCTION, &fromFile);
+    curl_easy_setopt(curl, CURLOPT_READDATA, upload);
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(uploadSize));
+  } else if (method == "PUT" || method == "PROPFIND") {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
   }
@@ -639,6 +683,80 @@ std::string WebDav::put(const std::string& path, std::string_view data, const st
   return {};
 }
 
+std::string Remote::getFile(const std::string& path, const fs::path& target) {
+  std::string etag;
+  writeFile(target, get(path, etag));
+  return etag;
+}
+
+std::string Remote::putFile(const std::string& path, const fs::path& source, const std::string& ifMatch) {
+  return put(path, readFile(source), ifMatch);
+}
+
+std::string WebDav::getFile(const std::string& path, const fs::path& target) {
+  fs::create_directories(target.parent_path());
+  std::FILE* file = std::fopen(target.c_str(), "wb");
+  if (!file) {
+    throw std::runtime_error("could not write " + target.string());
+  }
+  Response response;
+  try {
+    response = request("GET", path, {}, {}, file);
+  } catch (...) {
+    std::fclose(file);
+    std::error_code ignored;
+    fs::remove(target, ignored);
+    throw;
+  }
+  const bool written = std::fclose(file) == 0;
+  if (response.status != 200 || !written) {
+    std::error_code ignored;
+    fs::remove(target, ignored);
+    throw std::runtime_error(std::format("Downloading “{}” failed ({}).", path, response.status));
+  }
+  return response.etag;
+}
+
+std::string WebDav::putFile(const std::string& path, const fs::path& source, const std::string& ifMatch) {
+  std::error_code error;
+  const auto size = static_cast<std::int64_t>(fs::file_size(source, error));
+  std::FILE* file = std::fopen(source.c_str(), "rb");
+  if (!file || error) {
+    if (file) std::fclose(file);
+    throw std::runtime_error("could not read " + source.string());
+  }
+  const std::vector<std::string> guard{ifMatch.empty() ? std::string("If-None-Match: *")
+                                                       : std::format("If-Match: \"{}\"", ifMatch)};
+  Response response;
+  try {
+    response = request("PUT", path, {}, guard, nullptr, file, size);
+    if (response.status == 409 || response.status == 404) {
+      makeFolders(path);
+      std::rewind(file);
+      response = request("PUT", path, {}, guard, nullptr, file, size);
+    }
+  } catch (...) {
+    std::fclose(file);
+    throw;
+  }
+  std::fclose(file);
+  if (response.status == 412) {
+    throw std::runtime_error(std::format("“{}” changed on the server meanwhile; it syncs next time.", path));
+  }
+  if (response.status < 200 || response.status >= 300) {
+    throw std::runtime_error(std::format("Uploading “{}” failed ({}).", path, response.status));
+  }
+  if (!response.etag.empty()) {
+    return response.etag;
+  }
+  for (const auto& found : list()) {
+    if (found.path == path) {
+      return found.etag;
+    }
+  }
+  return {};
+}
+
 void WebDav::remove(const std::string& path, const std::string& ifMatch) {
   const auto response = request("DELETE", path, {}, {std::format("If-Match: \"{}\"", ifMatch)});
   if (response.status != 204 && response.status != 200 && response.status != 404) {
@@ -694,21 +812,19 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         }
         continue;
       }
-      if (it->is_regular_file() && static_cast<std::int64_t>(it->file_size()) <= maxFileSize) {
+      if (it->is_regular_file()) {
         // Same size and change time as when last hashed: the hash still holds.
         const auto [size, mtime] = stamp(it->path());
         const auto known = state.find(relative);
         local[relative] = known != state.end() && known->second.size == size && known->second.mtime == mtime
                                   && !known->second.hash.empty()
                               ? known->second.hash
-                              : sha256(readFile(it->path()));
+                              : sha256File(it->path());
       }
     }
     std::map<std::string, RemoteFile> there;
     for (auto& file : remote.list()) {
-      if (file.size <= maxFileSize) {
-        there[file.path] = file;
-      }
+      there[file.path] = file;
     }
 
     std::set<std::string> paths;
@@ -785,6 +901,17 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
       return report;
     }
+    const auto saveBaseFile = [&](const std::string& path, const fs::path& file) {
+      std::error_code ignored;
+      if (static_cast<std::int64_t>(fs::file_size(file, ignored)) <= textLimit) {
+        const auto text = readFile(file);
+        if (mergeable(text)) {
+          writeFile(baseDir / path, text);
+          return;
+        }
+      }
+      fs::remove(baseDir / path, ignored);
+    };
     const auto saveBase = [&](const std::string& path, std::string_view text) {
       std::error_code ignored;
       if (mergeable(text)) {
@@ -801,13 +928,11 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         const auto file = vault / path;
         switch (step) {
         case Step::Upload: {
-          const auto data = readFile(file);
-          const auto s = state.find(path);
           const auto r = there.find(path);
-          const auto etag = remote.put(path, data, r != there.end() ? r->second.etag : std::string{});
-          (void)s;
-          state[path] = withStamp(vault / path, {sha256(data), etag});
-          saveBase(path, data);
+          const auto hash = sha256File(file);
+          const auto etag = remote.putFile(path, file, r != there.end() ? r->second.etag : std::string{});
+          state[path] = withStamp(file, {hash, etag});
+          saveBaseFile(path, file);
           ++report.uploaded;
           report.events.push_back({Event::Kind::Upload, path, {}, r == there.end()});
           break;
@@ -815,10 +940,12 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         case Step::Download: {
           std::string etag;
           const bool created = !fs::exists(file, error);
-          const auto data = remote.get(path, etag);
-          writeFile(file, data);
-          state[path] = withStamp(vault / path, {sha256(data), etag.empty() ? there[path].etag : etag});
-          saveBase(path, data);
+          // Into a part file first: a cut connection never leaves half a file in place.
+          const fs::path part = file.string() + ".navette.part";
+          etag = remote.getFile(path, part);
+          fs::rename(part, file);
+          state[path] = withStamp(file, {sha256File(file), etag.empty() ? there[path].etag : etag});
+          saveBaseFile(path, file);
           ++report.downloaded;
           report.events.push_back({Event::Kind::Download, path, {}, created});
           break;
@@ -851,6 +978,29 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           fs::remove(baseDir / path, error);
           break;
         case Step::Both: {
+          std::error_code sizeError;
+          const bool large = static_cast<std::int64_t>(fs::file_size(file, sizeError)) > textLimit
+                             || there[path].size > textLimit;
+          if (large) {
+            // Too big to merge: compare, and keep both when they differ.
+            const fs::path part = file.string() + ".navette.part";
+            auto etag = remote.getFile(path, part);
+            if (etag.empty()) {
+              etag = there[path].etag;
+            }
+            if (sha256File(part) == sha256File(file)) {
+              fs::remove(part, error);
+              state[path] = withStamp(file, {sha256File(file), etag});
+              break;
+            }
+            const auto copy = conflictName(path);
+            fs::rename(part, vault / copy);
+            report.events.push_back({Event::Kind::Conflict, path, "server version kept as " + copy});
+            const auto newEtag = remote.putFile(path, file, etag);
+            state[path] = withStamp(file, {sha256File(file), newEtag});
+            ++report.conflicts;
+            break;
+          }
           const auto mine = readFile(file);
           std::string etag;
           const auto theirs = remote.get(path, etag);

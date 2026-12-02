@@ -20,6 +20,8 @@ what it is doing. Part of the Noctalia family of apps, without a graphical windo
 - A file deleted on one side is deleted on the other; locally it goes to the desktop Trash.
   If one run would delete more than a quarter of the files, it stops and waits for
   `navette sync --force NAME`.
+- Files of any size: transfers stream to and from disk (downloads land in a `.navette.part`
+  file and move into place when complete), and hashes are computed in pieces.
 - Checks are cheap: an unchanged local file (same size and change time) is not read again,
   one connection serves a whole run, and on Nextcloud, whose folder ETags change whenever
   anything inside changes, only folders that changed are listed again; a quiet check is a
@@ -72,6 +74,11 @@ interval = 120
 hidden = false
 ignore = ["*.tmp", "node_modules"]
 ```
+
+## Testing by hand
+
+`tests/webdav_server.py ROOT [PORT] [PREFIX]` serves a folder over WebDAV (standard library
+Python, no login), with Nextcloud-like folder ETags, to try Navette without a real server.
 
 ## Build
 

@@ -32,6 +32,7 @@ navette add NAME LOCAL URL --user USER   pair a folder (asks for the password)
 navette login NAME                       store or replace the password
 navette status                           pairs, states, last syncs, errors
 navette sync [NAME] [--force]            sync now
+navette sync NAME --dry-run              show what a sync would do, changing nothing
 navette pause NAME / resume NAME
 navette log [NAME] [-n N] [-f]           activity, optionally following it
 navette tui                              the interactive view

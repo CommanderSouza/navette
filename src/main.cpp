@@ -39,6 +39,7 @@ Pairs
 
 Syncing
   sync [NAME] [--force]   sync now (all pairs without NAME); --force allows mass deletions
+  sync NAME --dry-run     show what a sync would do, changing nothing
   pause NAME, resume NAME stop and restart syncing a pair
   log [NAME] [-n N] [-f]  recent activity; -f keeps following it
   tui                     the interactive view: pairs, activity and log
@@ -112,20 +113,33 @@ int printStatus(const Config& config) {
 }
 
 // Without the daemon, `sync` runs here and prints what it did.
-int syncHere(const Pair& pair, bool force) {
+int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   const auto filter = [&pair](std::string_view path) { return included(pair, path); };
   sync::WebDav remote(pair.remote, pair.user, loadPassword(pair).value_or(""), filter);
-  std::println("Syncing {}…", pair.name);
+  if (dryRun) {
+    std::println("What a sync of {} would do (nothing is changed):", pair.name);
+  } else {
+    std::println("Syncing {}…", pair.name);
+  }
   const auto report = sync::run(pair.local, pairState(pair.name), remote,
-                                {.include = filter, .allowMassDelete = force, .trashToDesktop = true});
+                                {.include = filter, .allowMassDelete = force, .trashToDesktop = true, .dryRun = dryRun});
   for (const auto& event : report.events) {
     std::println("  {:<13} {}{}", sync::kindName(event.kind), event.path, event.detail.empty() ? "" : " — " + event.detail);
-    appendLog({0, pair.name, sync::kindName(event.kind), event.path, event.detail});
+    if (!dryRun) {
+      appendLog({0, pair.name, sync::kindName(event.kind), event.path, event.detail});
+    }
   }
   if (!report.error.empty()) {
     std::println(stderr, "{}: {}", pair.name, report.error);
     appendLog({0, pair.name, "error", "", report.error});
     return 1;
+  }
+  if (dryRun) {
+    std::println("{}: would upload {}, download {}, delete {}; {} on both sides to compare", pair.name, report.uploaded,
+                 report.downloaded, report.deletedHere + report.deletedThere,
+                 report.events.size() - static_cast<std::size_t>(report.uploaded + report.downloaded + report.deletedHere
+                                                                + report.deletedThere));
+    return 0;
   }
   std::println("{}: {} up, {} down, {} deleted, {} merged, {} conflicts", pair.name, report.uploaded,
                report.downloaded, report.deletedHere + report.deletedThere, report.merged, report.conflicts);
@@ -232,6 +246,12 @@ int main(int argc, char* argv[]) {
     }
     if (command == "sync") {
       const bool force = flag("--force");
+      if (flag("--dry-run")) {
+        if (args.size() < 3 || args[1].starts_with("--")) {
+          throw std::runtime_error("usage: navette sync NAME --dry-run");
+        }
+        return syncHere(need(args[1]), force, true);
+      }
       std::optional<std::string> name;
       if (args.size() >= 2 && !args[1].starts_with("--")) {
         name = need(args[1]).name;

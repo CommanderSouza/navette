@@ -590,6 +590,24 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       return report;
     }
 
+    if (options.dryRun) {
+      // The plan as events: what a real run would do, before it looks inside changed files.
+      for (const auto& [path, step] : plan) {
+        switch (step) {
+        case Step::Upload: report.events.push_back({Event::Kind::Upload, path, "would upload"}); ++report.uploaded; break;
+        case Step::Download: report.events.push_back({Event::Kind::Download, path, "would download"}); ++report.downloaded; break;
+        case Step::DeleteHere: report.events.push_back({Event::Kind::DeletedHere, path, "would delete here"}); ++report.deletedHere; break;
+        case Step::DeleteThere: report.events.push_back({Event::Kind::DeletedThere, path, "would delete on the server"}); ++report.deletedThere; break;
+        case Step::Both:
+          report.events.push_back({Event::Kind::Merged, path,
+                                   state.contains(path) ? "changed on both sides: would merge or keep both"
+                                                        : "on both sides: would compare, keep both if different"});
+          break;
+        default: break;
+        }
+      }
+      return report;
+    }
     const auto saveBase = [&](const std::string& path, std::string_view text) {
       std::error_code ignored;
       if (mergeable(text)) {

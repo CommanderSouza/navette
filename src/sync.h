@@ -82,6 +82,7 @@ struct Options {
   Filter include;               // required
   bool allowMassDelete = false; // otherwise more than a quarter of the files (and over 5) stops the run
   bool trashToDesktop = true;   // files deleted on the server go to the desktop Trash
+  bool dryRun = false;          // only report what would happen; change nothing on either side
 };
 
 std::string sha256(std::string_view data);

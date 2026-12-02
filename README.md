@@ -5,6 +5,8 @@ rclone serve and others) and reacts to every change, like the Nextcloud desktop 
 any WebDAV, and without a bisync command to keep running. A *navette* is a shuttle: back and
 forth on a fixed route.
 
+![Navette](docs/screenshot.png)
+
 It is a command and a systemd user service, with `navette tui` for a lazygit-style view of
 what it is doing. Part of the Noctalia family of apps, without a graphical window.
 

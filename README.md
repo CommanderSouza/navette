@@ -90,3 +90,11 @@ meson setup build
 meson compile -C build
 meson test -C build --print-errorlogs
 ```
+
+## Credits
+
+Thanks to these open source projects:
+
+- [Nextcloud desktop client](https://github.com/nextcloud/desktop) (GPL-2.0-or-later): the model for Navette's always-on two-way sync.
+- [lazygit](https://github.com/jesseduffield/lazygit) (MIT): the inspiration for the layout of `navette tui`.
+- [Noctalia](https://github.com/noctalia-dev/noctalia) (MIT): the desktop shell whose palette and look Navette follows.

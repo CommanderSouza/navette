@@ -1,11 +1,13 @@
 pkgname=navette
 pkgver=0.1.2
-pkgrel=1
+pkgrel=2
 pkgdesc='Two-way WebDAV folder sync daemon that reacts to changes, with a TUI'
 arch=('x86_64')
 license=('MIT')
-depends=('glib2' 'json-glib' 'curl' 'libsecret' 'ncurses' 'gcc-libs' 'glibc')
+depends=('glib2' 'json-glib' 'curl' 'libsecret' 'ncurses' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
+optdepends=('kitty: launch the Navette TUI from the desktop')
 makedepends=('meson' 'ninja' 'pkgconf' 'tomlplusplus')
+checkdepends=('desktop-file-utils')
 source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
@@ -17,6 +19,7 @@ build() {
 check() {
   meson test -C build --print-errorlogs
   build/navette --version
+  desktop-file-validate "${pkgname}-${pkgver}/data/local.navette.Sync.desktop"
 }
 
 package() {

@@ -24,6 +24,8 @@ executable('navette',
 )
 
 install_data('data/navette.service', install_dir: get_option('prefix') / 'lib/systemd/user')
+install_data('data/local.navette.Sync.desktop', install_dir: get_option('datadir') / 'applications')
+install_data('data/local.navette.Sync.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses/navette')
 
 test('sync', executable('sync-test', 'tests/sync.cpp', dependencies: [core_dep]))

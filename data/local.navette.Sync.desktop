@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Navette
+GenericName=Folder Sync
+Comment=View WebDAV sync pairs and activity
+Exec=env -u TMUX -u TMUX_PANE -u TERM_PROGRAM kitty --app-id local.navette.Sync --title Navette --session none -- navette tui
+Icon=local.navette.Sync
+Terminal=false
+StartupWMClass=local.navette.Sync
+StartupNotify=false
+Categories=Network;FileTransfer;
+Keywords=WebDAV;Files;Sync;

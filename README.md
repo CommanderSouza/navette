@@ -57,7 +57,7 @@ the bar for a pair the daemon is syncing. `NO_COLOR` turns colours off.
 Start the service with `systemctl --user enable --now navette`. With it running, `navette sync
 NAME` asks the daemon and follows its run live; without it, the sync runs in the terminal.
 
-In `navette tui`: ↑↓ or j/k select a pair, Tab moves to the activity, `s` syncs the pair, `S`
+In `navette tui`: ↑↓ or j/k (or a click) select a pair, Tab (or a click) moves to the activity, the mouse wheel scrolls the panel under the pointer, `s` syncs the pair, `S`
 all of them, `p` pauses or resumes, `f` forces a sync past the mass-delete guard, `a` shows
 every pair's activity, `r` reloads the config, `q` quits.
 

@@ -136,6 +136,7 @@ private:
   void reload();
   void draw();
   void key(int ch);
+  void mouse();
   const Pair* selected() const;
   std::string stateOf(const Pair& pair) const;
   void notice(std::string value) {
@@ -158,6 +159,10 @@ private:
   std::string m_notice;
   std::int64_t m_noticeUntil = 0;
   bool m_quit = false;
+  // Where the last frame put the panels, for mouse hits.
+  int m_left = 0;
+  int m_pairsTop = 0;
+  int m_pairsRows = 0;
 };
 
 const Pair* Tui::selected() const {
@@ -211,6 +216,7 @@ void Tui::draw() {
   }
   const int left = std::clamp(cols * 36 / 100, 36, 64);
   const int right = cols - left;
+  m_left = left;
   const int body = rows - 1;
   const bool running = daemonRunning(m_status);
 
@@ -229,6 +235,8 @@ void Tui::draw() {
   // [2] Pairs.
   const int pairsTop = 3;
   const int pairsHeight = std::clamp(static_cast<int>(m_config.pairs.size()) + 2, 4, (body - 3) / 2);
+  m_pairsTop = pairsTop;
+  m_pairsRows = pairsHeight - 2;
   frame(pairsTop, 0, pairsHeight, left, 2, "Pairs", !m_activityFocused,
         m_config.pairs.empty() ? "" : std::format("{} of {}", m_selected + 1, m_config.pairs.size()));
   if (m_config.pairs.empty()) {
@@ -409,6 +417,7 @@ void Tui::key(int ch) {
   }
   const auto* pair = selected();
   switch (ch) {
+  case KEY_MOUSE: mouse(); break;
   case 'q':
   case 27: m_quit = true; break;
   case '\t':
@@ -468,11 +477,34 @@ void Tui::key(int ch) {
   }
 }
 
+// A click on a pair selects it and a click on Activity focuses it; the wheel scrolls the panel
+// under the pointer.
+void Tui::mouse() {
+  MEVENT event{};
+  if (getmouse(&event) != OK) return;
+  const bool onActivity = event.x >= m_left;
+  const int wheel = event.bstate & BUTTON4_PRESSED ? -1 : event.bstate & BUTTON5_PRESSED ? 1 : 0;
+  if (wheel != 0) {
+    m_activityFocused = onActivity;
+    key(wheel < 0 ? KEY_UP : KEY_DOWN);
+    return;
+  }
+  if (!(event.bstate & (BUTTON1_CLICKED | BUTTON1_PRESSED))) return;
+  m_activityFocused = onActivity;
+  const int row = event.y - m_pairsTop - 1;
+  if (!onActivity && row >= 0 && row < m_pairsRows && static_cast<std::size_t>(row) < m_config.pairs.size()) {
+    if (m_selected != static_cast<std::size_t>(row)) m_scroll = 0;
+    m_selected = static_cast<std::size_t>(row);
+  }
+}
+
 int Tui::run() {
   initscr();
   cbreak();
   noecho();
   keypad(stdscr, TRUE);
+  mousemask(BUTTON1_CLICKED | BUTTON1_PRESSED | BUTTON4_PRESSED | BUTTON5_PRESSED, nullptr);
+  mouseinterval(0);
   curs_set(0);
   set_escdelay(25);
   if (has_colors()) {

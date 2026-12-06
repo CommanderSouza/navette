@@ -978,6 +978,10 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           fs::remove(baseDir / path, error);
           break;
         case Step::Both: {
+          // Never synced before (a new device or pair): this side's copy may be stale, so the
+          // server's version stays the file and this one is kept beside it. With a history,
+          // both sides really edited it: this side's version goes up, the server's beside it.
+          const bool known = state.contains(path);
           std::error_code sizeError;
           const bool large = static_cast<std::int64_t>(fs::file_size(file, sizeError)) > textLimit
                              || there[path].size > textLimit;
@@ -994,6 +998,14 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
               break;
             }
             const auto copy = conflictName(path);
+            if (!known) {
+              fs::rename(file, vault / copy);
+              fs::rename(part, file);
+              report.events.push_back({Event::Kind::Conflict, path, "this device's version kept as " + copy});
+              state[path] = withStamp(file, {sha256File(file), etag});
+              ++report.conflicts;
+              break;
+            }
             fs::rename(part, vault / copy);
             report.events.push_back({Event::Kind::Conflict, path, "server version kept as " + copy});
             const auto newEtag = remote.putFile(path, file, etag);
@@ -1023,6 +1035,14 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
             saveBase(path, *merged);
             ++report.merged;
             report.events.push_back({Event::Kind::Merged, path, "changed on both sides, merged"});
+          } else if (!known) {
+            const auto copy = conflictName(path);
+            writeFile(vault / copy, mine);
+            writeFile(file, theirs);
+            report.events.push_back({Event::Kind::Conflict, path, "this device's version kept as " + copy});
+            state[path] = withStamp(vault / path, {sha256(theirs), etag});
+            saveBase(path, theirs);
+            ++report.conflicts;
           } else {
             // Keep both: the server's version beside this one, which goes up as the file.
             const auto copy = conflictName(path);

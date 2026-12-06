@@ -132,6 +132,19 @@ int main() {
   remote.files.clear();
   report = run(vault, state, remote, options);
   check(!report.error.empty() && fs::exists(vault / "n0.md"), "mass delete stops");
+  // A stale copy never wins the first sync: the server's version stays the file.
+  const auto fresh = root / "fresh";
+  MemoryRemote other;
+  write(fresh / "Note.md", "old copy\n");
+  other.set("Note.md", "newer on the server\n");
+  report = run(fresh, root / "fresh-state", other, options);
+  bool kept = false;
+  for (const auto& entry : fs::directory_iterator(fresh)) {
+    kept |= entry.path().filename().string().starts_with("Note (conflict ") && read(entry.path()) == "old copy\n";
+  }
+  check(report.conflicts == 1 && read(fresh / "Note.md") == "newer on the server\n"
+            && other.files["Note.md"].first == "newer on the server\n" && kept, "first sync keeps the server's version");
+
   fs::remove_all(root);
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

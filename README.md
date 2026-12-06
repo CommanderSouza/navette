@@ -20,6 +20,8 @@ entry and icon. Part of the Noctalia family of apps.
   sync, so only what changed moves, in the right direction.
 - A text file changed on both sides is merged line by line. If both changed the same lines,
   the server's version is kept beside yours as `name (conflict DATE).ext`. Nothing is lost.
+  A file that differs on both sides before Navette has ever synced it (a new pair or device)
+  keeps the server's version, with yours beside it, so a stale copy never replaces a newer one.
 - A file deleted on one side is deleted on the other; locally it goes to the desktop Trash.
   If one run would delete more than a quarter of the files, it stops and waits for
   `navette sync --force NAME`.

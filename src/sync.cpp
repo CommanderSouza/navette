@@ -921,6 +921,8 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       }
     };
     std::size_t done = 0;
+    // Saved along the way too, so a run cut short (a reboot, a crash) resumes where it was.
+    auto saved = std::chrono::steady_clock::now();
     for (const auto& [path, step] : plan) {
       tell({.phase = Progress::Phase::Working, .done = done, .total = plan.size(), .path = path});
       const auto eventsBefore = report.events.size();
@@ -1066,6 +1068,10 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       ++done;
       tell({.phase = Progress::Phase::Working, .done = done, .total = plan.size(), .path = path,
             .event = report.events.size() > eventsBefore ? &report.events.back() : nullptr});
+      if (std::chrono::steady_clock::now() - saved > std::chrono::seconds(10)) {
+        saveState(stateFile, state);
+        saved = std::chrono::steady_clock::now();
+      }
     }
     saveState(stateFile, state);
     tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});

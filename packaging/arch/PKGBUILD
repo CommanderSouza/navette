@@ -12,7 +12,8 @@ source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 build() {
-  arch-meson "${pkgname}-${pkgver}" build
+  meson setup "${pkgname}-${pkgver}" build \
+    --prefix=/usr --libexecdir=lib --sbindir=bin --buildtype=plain --auto-features=enabled --wrap-mode=nodownload -Db_pie=true
   meson compile -C build
 }
 

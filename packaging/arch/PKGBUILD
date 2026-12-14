@@ -1,6 +1,6 @@
 pkgname=navette
 pkgver=0.2.2
-pkgrel=2
+pkgrel=3
 pkgdesc='Two-way WebDAV folder sync daemon that reacts to changes, with a TUI'
 arch=('x86_64')
 license=('GPL-3.0-or-later')
@@ -12,6 +12,9 @@ source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 build() {
+  # Portable x86_64 code: the package is published to the Disroot repository.
+  export CFLAGS="$CFLAGS -march=x86-64 -mtune=generic"
+  export CXXFLAGS="$CXXFLAGS -march=x86-64 -mtune=generic"
   meson setup "${pkgname}-${pkgver}" build \
     --prefix=/usr --libexecdir=lib --sbindir=bin --buildtype=plain --auto-features=enabled --wrap-mode=nodownload -Db_pie=true
   meson compile -C build

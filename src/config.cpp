@@ -190,6 +190,14 @@ bool included(const Pair& pair, std::string_view path) {
   return true;
 }
 
+std::string filterKey(const Pair& pair) {
+  std::string key = pair.hidden ? "hidden" : "visible";
+  for (const auto& pattern : pair.ignore) {
+    key += '\n' + pattern;
+  }
+  return key;
+}
+
 std::optional<std::string> loadPassword(const Pair& pair) {
   gchar* password = secret_password_lookup_sync(schema(), nullptr, nullptr, "url", pair.remote.c_str(), "user",
                                                 pair.user.c_str(), nullptr);

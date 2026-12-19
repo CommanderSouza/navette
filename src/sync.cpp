@@ -382,10 +382,11 @@ WebDav::~WebDav() {
   }
 }
 
-void WebDav::useListingCache(fs::path file) {
+void WebDav::useListingCache(fs::path file, std::string filterKey) {
   // Only Nextcloud is known to change a folder's ETag when anything below it changes.
   if (m_url.find("/remote.php/") != std::string::npos) {
     m_cacheFile = std::move(file);
+    m_cacheKey = m_url + "\n" + filterKey;
   }
 }
 
@@ -483,29 +484,53 @@ struct FolderListing {
   std::vector<std::pair<std::string, std::string>> folders; // path, etag
 };
 
-std::map<std::string, FolderListing> loadListing(const fs::path& file) {
+JsonObject* objectMember(JsonObject* object, const char* name) {
+  JsonNode* node = object ? json_object_get_member(object, name) : nullptr;
+  return node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : nullptr;
+}
+
+JsonArray* arrayMember(JsonObject* object, const char* name) {
+  JsonNode* node = object ? json_object_get_member(object, name) : nullptr;
+  return node && JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : nullptr;
+}
+
+// The listing saved for `key` (the address and the rules), or nothing when it was saved for
+// another one or by Navette 0.2, which kept no key.
+std::map<std::string, FolderListing> loadListing(const fs::path& file, const std::string& key) {
   std::map<std::string, FolderListing> out;
   JsonParser* parser = json_parser_new();
   if (!file.empty() && json_parser_load_from_file(parser, file.c_str(), nullptr)) {
     JsonNode* root = json_parser_get_root(parser);
-    JsonObject* object = root && JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
+    JsonObject* top = root && JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
+    const bool same = top && json_object_get_int_member_with_default(top, "version", 0) == 2
+                      && key == json_object_get_string_member_with_default(top, "key", "");
+    JsonObject* object = same ? objectMember(top, "folders") : nullptr;
     GList* names = object ? json_object_get_members(object) : nullptr;
     for (GList* it = names; it; it = it->next) {
       const char* folder = static_cast<const char*>(it->data);
-      JsonObject* entry = json_object_get_object_member(object, folder);
-      FolderListing listing{json_object_get_string_member_with_default(entry, "etag", ""), {}, {}};
-      JsonArray* files = json_object_get_array_member(entry, "files");
-      for (guint i = 0; files && i < json_array_get_length(files); ++i) {
-        JsonObject* f = json_array_get_object_element(files, i);
-        listing.files.push_back({json_object_get_string_member_with_default(f, "path", ""),
-                                 json_object_get_string_member_with_default(f, "etag", ""),
-                                 json_object_get_int_member_with_default(f, "size", 0)});
+      JsonObject* entry = objectMember(object, folder);
+      if (!entry) {
+        continue;
       }
-      JsonArray* folders = json_object_get_array_member(entry, "folders");
+      FolderListing listing{json_object_get_string_member_with_default(entry, "etag", ""), {}, {}};
+      JsonArray* files = arrayMember(entry, "files");
+      for (guint i = 0; files && i < json_array_get_length(files); ++i) {
+        JsonNode* node = json_array_get_element(files, i);
+        JsonObject* f = JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : nullptr;
+        if (f) {
+          listing.files.push_back({json_object_get_string_member_with_default(f, "path", ""),
+                                   json_object_get_string_member_with_default(f, "etag", ""),
+                                   json_object_get_int_member_with_default(f, "size", 0)});
+        }
+      }
+      JsonArray* folders = arrayMember(entry, "folders");
       for (guint i = 0; folders && i < json_array_get_length(folders); ++i) {
-        JsonObject* f = json_array_get_object_element(folders, i);
-        listing.folders.emplace_back(json_object_get_string_member_with_default(f, "path", ""),
-                                     json_object_get_string_member_with_default(f, "etag", ""));
+        JsonNode* node = json_array_get_element(folders, i);
+        JsonObject* f = JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : nullptr;
+        if (f) {
+          listing.folders.emplace_back(json_object_get_string_member_with_default(f, "path", ""),
+                                       json_object_get_string_member_with_default(f, "etag", ""));
+        }
       }
       out[folder] = std::move(listing);
     }
@@ -515,7 +540,7 @@ std::map<std::string, FolderListing> loadListing(const fs::path& file) {
   return out;
 }
 
-void saveListing(const fs::path& file, const std::map<std::string, FolderListing>& listing) {
+void saveListing(const fs::path& file, const std::string& key, const std::map<std::string, FolderListing>& listing) {
   JsonObject* object = json_object_new();
   for (const auto& [folder, entry] : listing) {
     JsonObject* item = json_object_new();
@@ -539,8 +564,12 @@ void saveListing(const fs::path& file, const std::map<std::string, FolderListing
     json_object_set_array_member(item, "folders", folders);
     json_object_set_object_member(object, folder.c_str(), item);
   }
+  JsonObject* top = json_object_new();
+  json_object_set_int_member(top, "version", 2);
+  json_object_set_string_member(top, "key", key.c_str());
+  json_object_set_object_member(top, "folders", object);
   JsonNode* root = json_node_new(JSON_NODE_OBJECT);
-  json_node_take_object(root, object);
+  json_node_take_object(root, top);
   JsonGenerator* generator = json_generator_new();
   json_generator_set_root(generator, root);
   gsize length = 0;
@@ -557,17 +586,27 @@ std::vector<RemoteFile> WebDav::list() {
   static constexpr std::string_view query =
       R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>)"
       R"(<d:getcontentlength/></d:prop></d:propfind>)";
-  const auto previous = loadListing(m_cacheFile);
+  const auto previous = loadListing(m_cacheFile, m_cacheKey);
   std::map<std::string, FolderListing> current;
   std::vector<RemoteFile> out;
-  // A folder whose ETag did not move is taken whole from the last listing, subfolders included.
+  // A folder whose ETag did not move is taken whole from the last listing, subfolders included,
+  // and checked against the rules again: a file left out now must never look deleted here.
   std::function<void(const std::string&)> reuse = [&](const std::string& folder) {
     const auto& entry = previous.at(folder);
-    current[folder] = entry;
-    out.insert(out.end(), entry.files.begin(), entry.files.end());
+    auto& kept = current[folder];
+    kept.etag = entry.etag;
+    for (const auto& file : entry.files) {
+      if (m_include(file.path)) {
+        kept.files.push_back(file);
+        out.push_back(file);
+      }
+    }
     for (const auto& [sub, etag] : entry.folders) {
-      if (previous.contains(sub)) {
-        reuse(sub);
+      if (m_include(sub + "/")) {
+        kept.folders.emplace_back(sub, etag);
+        if (previous.contains(sub)) {
+          reuse(sub);
+        }
       }
     }
   };
@@ -624,7 +663,7 @@ std::vector<RemoteFile> WebDav::list() {
     current[folder] = std::move(listing);
   }
   if (!m_cacheFile.empty()) {
-    saveListing(m_cacheFile, current);
+    saveListing(m_cacheFile, m_cacheKey, current);
   }
   return out;
 }

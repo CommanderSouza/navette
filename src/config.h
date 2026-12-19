@@ -46,6 +46,8 @@ std::string formatConfig(const Config& config);
 // Whether a relative path ('/' separators, folders end with '/') takes part in a pair's sync.
 // Always left out: the pair's own temporary files and Navette's conflict copies' partials.
 bool included(const Pair& pair, std::string_view path);
+// The rules `included` follows for a pair, as text: equal keys, equal choices.
+std::string filterKey(const Pair& pair);
 
 // Keyring: one password per pair (server and user), via the Secret Service.
 std::optional<std::string> loadPassword(const Pair& pair);

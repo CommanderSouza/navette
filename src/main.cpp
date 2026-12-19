@@ -198,7 +198,7 @@ std::string eventLine(const std::string& kind, bool created, const std::string& 
 int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   const auto filter = [&pair](std::string_view path) { return included(pair, path); };
   sync::WebDav remote(pair.remote, pair.user, loadPassword(pair).value_or(""), filter);
-  remote.useListingCache(pairState(pair.name) / "listing.json");
+  remote.useListingCache(pairState(pair.name) / "listing.json", filterKey(pair));
   const bool live = term::colour();
   const auto started = std::chrono::steady_clock::now();
   const auto elapsed = [&started] {

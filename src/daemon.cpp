@@ -227,7 +227,7 @@ void Daemon::startSync(Worker& worker) {
   worker.thread = std::thread([this, pair = worker.pair, password, force, live = worker.live] {
     const auto filter = [pair](std::string_view path) { return included(pair, path); };
     sync::WebDav remote(pair.remote, pair.user, password, filter);
-    remote.useListingCache(pairState(pair.name) / "listing.json");
+    remote.useListingCache(pairState(pair.name) / "listing.json", filterKey(pair));
     sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true};
     options.progress = [live](const sync::Progress& progress) {
       std::lock_guard lock(live->mutex);

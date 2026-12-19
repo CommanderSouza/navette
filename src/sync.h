@@ -47,8 +47,10 @@ public:
   WebDav& operator=(const WebDav&) = delete;
   // Remember the listing in `file` and, on Nextcloud (whose folder ETags change whenever
   // anything inside changes), only look inside folders whose ETag moved: a quiet check is
-  // one request instead of one per folder.
-  void useListingCache(std::filesystem::path file);
+  // one request instead of one per folder. `filterKey` names the rules behind `include`
+  // (hidden files, ignore patterns): a listing made for another address or under other
+  // rules is never reused.
+  void useListingCache(std::filesystem::path file, std::string filterKey);
   std::vector<RemoteFile> list() override;
   // Asks the server about the folder itself: throws when the login or the address is wrong.
   void check();
@@ -76,6 +78,7 @@ private:
   Filter m_include;
   void* m_curl = nullptr; // one connection for every request of a run
   std::filesystem::path m_cacheFile;
+  std::string m_cacheKey;
 };
 
 // One file action, for the log.

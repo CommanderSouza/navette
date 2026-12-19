@@ -392,6 +392,24 @@ std::optional<std::string> merge3(std::string_view base, std::string_view local,
   return out;
 }
 
+bool safePath(std::string_view path) {
+  if (path.empty() || path.find('\0') != std::string_view::npos) {
+    return false;
+  }
+  std::size_t start = 0;
+  while (true) {
+    const auto slash = path.find('/', start);
+    const auto part = path.substr(start, slash == std::string_view::npos ? std::string_view::npos : slash - start);
+    if (part.empty() || part == "." || part == "..") {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      return true;
+    }
+    start = slash + 1;
+  }
+}
+
 std::string conflictName(std::string_view path, int copy) {
   const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm local{};
@@ -685,7 +703,10 @@ std::vector<RemoteFile> WebDav::list() {
         href = slash == std::string::npos ? "/" : href.substr(slash);
       }
       char* decoded = g_uri_unescape_string(href.c_str(), nullptr);
-      std::string path = decoded ? decoded : href;
+      if (!decoded) {
+        continue; // not a name a file can have here
+      }
+      std::string path = decoded;
       g_free(decoded);
       if (!path.starts_with(m_prefix)) {
         continue;
@@ -698,7 +719,9 @@ std::vector<RemoteFile> WebDav::list() {
         listing.etag = item.etag; // the folder itself
         continue;
       }
-      if (path.empty() || !m_include(item.folder ? path + "/" : path)) {
+      // Never a name that leads outside the folder ("..") or into a part of it not asked for.
+      if (!safePath(path) || (!folder.empty() && !path.starts_with(folder + "/"))
+          || !m_include(item.folder ? path + "/" : path)) {
         continue;
       }
       if (item.folder) {
@@ -973,6 +996,10 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     walk(vault, "");
     std::map<std::string, RemoteFile> there;
     for (auto& file : remote.list()) {
+      if (!safePath(file.path)) {
+        report.events.push_back({Event::Kind::Error, file.path, "the server listed a name that leads outside the folder; left alone"});
+        continue;
+      }
       there[file.path] = file;
     }
 

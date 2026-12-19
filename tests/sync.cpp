@@ -29,11 +29,12 @@ public:
   std::map<std::string, std::pair<std::string, std::string>> files; // path -> data, etag
   int next = 1;
   std::function<void()> during; // runs inside each transfer, like an edit made meanwhile
+  bool hidden = false;          // list hidden files too
   void set(const std::string& path, std::string data) { files[path] = {std::move(data), std::format("e{}", next++)}; }
   std::vector<RemoteFile> list() override {
     std::vector<RemoteFile> out;
     for (const auto& [path, file] : files) {
-      if (visible(path)) {
+      if (hidden || visible(path)) {
         out.push_back({path, file.second, static_cast<std::int64_t>(file.first.size())});
       }
     }
@@ -99,7 +100,12 @@ int main() {
     check(!merge3(base, scrambled, "x\n" + base), "a long file rewritten whole is kept twice, not merged");
   }
 
-  gchar* dir = g_dir_make_tmp("carnet-sync-XXXXXX", nullptr);
+  check(safePath("a.md") && safePath("Folder/Sub/b.md") && safePath("..hidden/x") && !safePath("../x")
+            && !safePath("a/../../x") && !safePath("/etc/passwd") && !safePath("a//b") && !safePath("a/./b")
+            && !safePath(""),
+        "server names that leave the folder are refused");
+
+  gchar* dir = g_dir_make_tmp("navette-sync-XXXXXX", nullptr);
   const fs::path root(dir);
   g_free(dir);
   const auto vault = root / "vault";
@@ -238,6 +244,20 @@ int main() {
     server.files.erase("Folder/Sub/Gone too.md");
     run(twice, twiceState, server, options);
     check(!fs::exists(twice / "Folder/Sub") && fs::exists(twice / "Folder"), "a folder emptied on the server goes");
+  }
+
+  // A name from the server that leads outside the folder is never written.
+  {
+    const auto inside = root / "inside";
+    fs::create_directories(inside);
+    MemoryRemote server;
+    server.hidden = true;
+    server.set("../escaped.md", "no\n");
+    server.set("ok.md", "yes\n");
+    auto everything = options;
+    everything.include = [](std::string_view) { return true; };
+    report = run(inside, root / "inside-state", server, everything);
+    check(!fs::exists(root / "escaped.md") && fs::exists(inside / "ok.md"), "no file written outside the folder");
   }
 
   // A pair pointed at another server starts over: nothing looks deleted.

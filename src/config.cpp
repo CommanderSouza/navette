@@ -62,6 +62,18 @@ fs::path expandHome(std::string_view path) {
   return fs::path(std::string(path));
 }
 
+std::optional<std::string> nameProblem(std::string_view name) {
+  if (name.empty() || name == "." || name == ".." || name.starts_with('-')) {
+    return std::format("“{}” cannot be a pair name", name);
+  }
+  for (const unsigned char c : name) {
+    if (c == '/' || c < 0x20 || c == 0x7f) {
+      return std::format("a pair name cannot contain “/” or control characters (“{}”)", name);
+    }
+  }
+  return std::nullopt;
+}
+
 Config parseConfig(std::string_view text) {
   Config config;
   toml::table table;
@@ -92,6 +104,9 @@ Config parseConfig(std::string_view text) {
       }
       if (pair.name.empty() || pair.local.empty() || pair.remote.empty()) {
         throw std::runtime_error("every [[pair]] needs name, local and remote");
+      }
+      if (const auto problem = nameProblem(pair.name)) {
+        throw std::runtime_error(*problem);
       }
       if (config.find(pair.name)) {
         throw std::runtime_error(std::format("two pairs are called “{}”", pair.name));

@@ -38,6 +38,9 @@ std::filesystem::path stateDir();                      // ~/.local/state/navette
 std::filesystem::path pairState(std::string_view name); // per pair: hashes, ETags, base copies
 std::filesystem::path expandHome(std::string_view path);
 
+// Why a pair name cannot be used (it names a folder in the state), or nothing when it can.
+std::optional<std::string> nameProblem(std::string_view name);
+
 Config loadConfig(); // throws std::runtime_error with the file's error
 Config parseConfig(std::string_view text);
 void saveConfig(const Config& config);

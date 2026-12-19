@@ -193,7 +193,11 @@ void Daemon::startSync(Worker& worker) {
   std::error_code error;
   if (!fs::is_directory(worker.pair.local, error)) {
     auto& status = m_status.pairs[worker.pair.name];
+    if (status.lastError.empty() || !status.lastError.starts_with("The local folder")) {
+      appendLog({0, worker.pair.name, "error", "", "The local folder does not exist: " + worker.pair.local.string()});
+    }
     status.lastError = "The local folder does not exist: " + worker.pair.local.string();
+    status.started = status.lastRun = now();
     setState(worker.pair.name, "error");
     return;
   }

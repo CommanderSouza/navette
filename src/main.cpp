@@ -11,14 +11,20 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <chrono>
+#include <csignal>
 #include <clocale>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <print>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -28,6 +34,8 @@ namespace fs = std::filesystem;
 using namespace navette;
 
 namespace {
+
+std::atomic<bool> stopRequested = false; // Ctrl+C during a sync run here
 
 constexpr const char* usage = R"(Usage: navette COMMAND [ARGS]
 
@@ -199,6 +207,7 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   const auto filter = [&pair](std::string_view path) { return included(pair, path); };
   sync::WebDav remote(pair.remote, pair.user, loadPassword(pair).value_or(""), filter);
   remote.useListingCache(pairState(pair.name) / "listing.json", filterKey(pair));
+  remote.setCancel(&stopRequested);
   const bool live = term::colour();
   const auto started = std::chrono::steady_clock::now();
   const auto elapsed = [&started] {
@@ -215,6 +224,7 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   };
   sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true, .dryRun = dryRun};
   options.identity = pairIdentity(pair);
+  options.cancel = &stopRequested;
   options.progress = [&](const sync::Progress& progress) {
     if (progress.event && !dryRun) {
       clearLine();
@@ -253,6 +263,11 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
       std::println("{}", eventLine(sync::kindName(event.kind), event.created, event.path,
                                    event.kind == sync::Event::Kind::Merged ? event.detail : std::string{}));
     }
+  }
+  if (report.cancelled) {
+    std::println("\n  {} {}", term::paint("‖", term::Yellow, term::Bold),
+                 term::paint("Stopped; what is left syncs next time.", term::Yellow));
+    return 130;
   }
   if (!report.error.empty()) {
     std::println("\n  {} {}", term::paint("✗", term::Red, term::Bold), term::paint(report.error, term::Red));
@@ -310,7 +325,6 @@ int followDaemon(const std::string& name) {
   const bool live = term::colour();
   std::println("{} {} {}", term::paint("Syncing", term::Blue, term::Bold), term::paint(name, term::Bold),
                term::paint("· by the daemon (Ctrl+C stops watching, not the sync)", term::Grey));
-  bool seenRun = false;
   while (true) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     const auto status = readStatus();
@@ -330,9 +344,9 @@ int followDaemon(const std::string& name) {
       return 1;
     }
     const auto& s = it->second;
-    seenRun |= s.state == "syncing";
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    if (s.state != "syncing" && (seenRun || s.lastRun >= asked) && s.lastRun >= asked - 1) {
+    // Done when a run that started after the ask has finished (not one already under way).
+    if (s.state != "syncing" && s.started >= asked && s.lastRun >= s.started) {
       if (!s.lastError.empty()) {
         std::println("\n  {} {}", term::paint("✗", term::Red, term::Bold), term::paint(s.lastError, term::Red));
         return 1;
@@ -399,6 +413,67 @@ int followLog(const std::optional<std::string>& pair, std::size_t count, bool fo
   }
 }
 
+// The words and options after the command, in any order: `sync --force notes` and
+// `sync notes --force` mean the same.
+struct Args {
+  std::vector<std::string> words;
+  std::map<std::string, std::string> values;
+  std::set<std::string> flags;
+  bool has(const std::string& flag) const { return flags.contains(flag); }
+  std::optional<std::string> value(const std::string& name) const {
+    const auto it = values.find(name);
+    return it == values.end() ? std::nullopt : std::optional(it->second);
+  }
+};
+
+Args parseArgs(const std::vector<std::string>& args, std::initializer_list<std::string_view> valued,
+               std::initializer_list<std::string_view> flags) {
+  Args out;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    const auto& arg = args[i];
+    if (arg == "--") {
+      out.words.insert(out.words.end(), args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
+      break;
+    }
+    if (!arg.starts_with('-') || arg == "-") {
+      out.words.push_back(arg);
+      continue;
+    }
+    const auto equals = arg.find('=');
+    const auto name = arg.substr(0, equals);
+    if (std::ranges::find(valued, name) != valued.end()) {
+      if (equals != std::string::npos) {
+        out.values[name] = arg.substr(equals + 1);
+      } else if (i + 1 < args.size()) {
+        out.values[name] = args[++i];
+      } else {
+        throw std::runtime_error(std::format("{} needs a value", name));
+      }
+    } else if (equals == std::string::npos && std::ranges::find(flags, name) != flags.end()) {
+      out.flags.insert(name);
+    } else {
+      throw std::runtime_error(std::format("{} {} has no option {}", "navette", args[0], arg));
+    }
+  }
+  return out;
+}
+
+int number(const std::string& text, const char* what) {
+  int value = 0;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size()) {
+    throw std::runtime_error(std::format("{} must be a whole number, not “{}”", what, text));
+  }
+  return value;
+}
+
+// Whether two folders are the same or one holds the other: two pairs there would fight.
+bool overlapping(const fs::path& a, const fs::path& b) {
+  const auto x = a.lexically_normal().string() + "/";
+  const auto y = b.lexically_normal().string() + "/";
+  return x.starts_with(y) || y.starts_with(x);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -409,26 +484,21 @@ int main(int argc, char* argv[]) {
     std::println("{}", usage);
     return args.empty() ? 1 : 0;
   }
-  if (args[0] == "--version") {
+  if (args[0] == "--version" || args[0] == "version") {
     std::println("Navette {}", NAVETTE_VERSION);
     return 0;
   }
-  const auto option = [&args](const std::string& name) {
-    for (std::size_t i = 1; i + 1 < args.size(); ++i) {
-      if (args[i] == name) {
-        return std::optional<std::string>(args[i + 1]);
-      }
-    }
-    return std::optional<std::string>();
-  };
-  const auto flag = [&args](const std::string& name) { return std::ranges::find(args, name) != args.end(); };
   const auto& command = args[0];
   try {
-    if (command == "daemon") {
-      return runDaemon();
-    }
-    if (command == "tui") {
-      return runTui();
+    const auto words = [&command](const Args& parsed, std::size_t least, std::size_t most, const char* usageLine) {
+      if (parsed.words.size() < least || parsed.words.size() > most) {
+        throw std::runtime_error(std::format("usage: navette {}", usageLine));
+      }
+      (void)command;
+    };
+    if (command == "daemon" || command == "tui") {
+      words(parseArgs(args, {}, {}), 0, 0, command == "daemon" ? "daemon" : "tui");
+      return command == "daemon" ? runDaemon() : runTui();
     }
     auto config = loadConfig();
     const auto need = [&config](const std::string& name) -> const Pair& {
@@ -439,57 +509,104 @@ int main(int argc, char* argv[]) {
       return *pair;
     };
     if (command == "add") {
-      if (args.size() < 4) {
-        throw std::runtime_error("usage: navette add NAME LOCAL URL [--user USER]");
+      const auto parsed = parseArgs(args, {"--user", "--interval"}, {"--hidden", "--no-login"});
+      words(parsed, 3, 3, "add NAME LOCAL URL [--user USER] [--interval SECONDS] [--hidden] [--no-login]");
+      const auto& name = parsed.words[0];
+      if (const auto problem = nameProblem(name)) {
+        throw std::runtime_error(*problem);
       }
-      if (config.find(args[1])) {
-        throw std::runtime_error(std::format("a pair called “{}” already exists", args[1]));
+      if (config.find(name)) {
+        throw std::runtime_error(std::format("a pair called “{}” already exists", name));
       }
-      Pair pair{.name = args[1], .local = fs::absolute(expandHome(args[2])), .remote = args[3],
-                .user = option("--user").value_or(""), .interval = std::stoi(option("--interval").value_or("120")),
-                .hidden = flag("--hidden")};
+      Pair pair{.name = name, .local = fs::absolute(expandHome(parsed.words[1])).lexically_normal(),
+                .remote = parsed.words[2], .user = parsed.value("--user").value_or(""),
+                .interval = number(parsed.value("--interval").value_or("120"), "--interval"),
+                .hidden = parsed.has("--hidden")};
+      if (!pair.remote.starts_with("https://") && !pair.remote.starts_with("http://")) {
+        throw std::runtime_error("the server address must start with https:// (or http://)");
+      }
+      if (pair.interval < 15) {
+        throw std::runtime_error("--interval must be at least 15 seconds");
+      }
+      for (const auto& other : config.pairs) {
+        if (overlapping(other.local, pair.local)) {
+          throw std::runtime_error(std::format("{} overlaps the folder of pair “{}” ({}); two pairs there would "
+                                               "undo each other's work",
+                                               pair.local.string(), other.name, other.local.string()));
+        }
+      }
+      std::error_code error;
+      if (fs::exists(pair.local, error) && !fs::is_directory(pair.local, error)) {
+        throw std::runtime_error(pair.local.string() + " is a file, not a folder");
+      }
       fs::create_directories(pair.local);
       config.pairs.push_back(pair);
       saveConfig(config);
       std::println("Added {}: {} ⇄ {}", pair.name, pair.local.string(), pair.remote);
-      if (!flag("--no-login")) {
+      if (pair.remote.starts_with("http://")) {
+        std::println(stderr, "{}", term::paint("Note: with http:// the password and files cross the network "
+                                               "unencrypted; use https:// unless the server is on this machine.",
+                                               term::Yellow));
+      }
+      if (!parsed.has("--no-login")) {
         login(pair);
       }
       request(pair.name, "sync");
       std::println("The daemon picks it up now; see it with: navette status");
       return 0;
     }
-    if (command == "remove" && args.size() >= 2) {
-      const auto pair = need(args[1]);
-      std::erase_if(config.pairs, [&](const Pair& p) { return p.name == pair.name; });
-      saveConfig(config);
-      forgetPassword(pair);
-      std::error_code error;
-      fs::remove_all(pairState(pair.name), error);
-      std::println("Removed {}. Its files stay where they are, here and on the server.", pair.name);
-      return 0;
-    }
-    if (command == "login" && args.size() >= 2) {
-      if (!login(need(args[1]))) {
-        return 1;
+    if (command == "remove" || command == "login" || command == "pause" || command == "resume") {
+      const auto parsed = parseArgs(args, {}, {});
+      words(parsed, 1, 1, std::format("{} NAME", command).c_str());
+      const auto pair = need(parsed.words[0]);
+      if (command == "remove") {
+        std::erase_if(config.pairs, [&](const Pair& p) { return p.name == pair.name; });
+        saveConfig(config);
+        forgetPassword(pair);
+        std::error_code error;
+        fs::remove_all(pairState(pair.name), error);
+        auto paused = readPaused();
+        if (paused.erase(pair.name)) {
+          writePaused(paused);
+        }
+        std::println("Removed {}. Its files stay where they are, here and on the server.", pair.name);
+        return 0;
       }
-      request(args[1], "sync");
+      if (command == "login") {
+        if (!login(pair)) {
+          return 1;
+        }
+        request(pair.name, "sync");
+        return 0;
+      }
+      auto paused = readPaused();
+      command == "pause" ? (void)paused.insert(pair.name) : (void)paused.erase(pair.name);
+      writePaused(paused);
+      request(pair.name, command);
+      std::println("{} {}.", pair.name, command == "pause" ? "paused" : "resumed");
       return 0;
     }
     if (command == "list" || command == "status") {
+      words(parseArgs(args, {}, {}), 0, 0, command.c_str());
       return printStatus(config);
     }
     if (command == "sync") {
-      const bool force = flag("--force");
-      if (flag("--dry-run")) {
-        if (args.size() < 3 || args[1].starts_with("--")) {
+      const auto parsed = parseArgs(args, {}, {"--force", "--dry-run"});
+      words(parsed, 0, 1, "sync [NAME] [--force]  or  navette sync NAME --dry-run");
+      const bool force = parsed.has("--force");
+      std::optional<std::string> name;
+      if (!parsed.words.empty()) {
+        name = need(parsed.words[0]).name;
+      }
+      if (parsed.has("--dry-run")) {
+        if (!name) {
           throw std::runtime_error("usage: navette sync NAME --dry-run");
         }
-        return syncHere(need(args[1]), force, true);
+        return syncHere(need(*name), force, true);
       }
-      std::optional<std::string> name;
-      if (args.size() >= 2 && !args[1].starts_with("--")) {
-        name = need(args[1]).name;
+      const auto paused = readPaused();
+      if (name && paused.contains(*name)) {
+        throw std::runtime_error(std::format("{} is paused; resume it first with: navette resume {}", *name, *name));
       }
       if (daemonRunning(readStatus())) {
         request(name.value_or("*"), force ? "force" : "sync");
@@ -499,29 +616,39 @@ int main(int argc, char* argv[]) {
         }
         return followDaemon(*name);
       }
+      // Ctrl+C stops between files (a transfer under way is cut); a second one quits at once.
+      std::signal(SIGINT, +[](int) {
+        stopRequested.store(true);
+        std::signal(SIGINT, SIG_DFL);
+      });
       int result = 0;
       for (const auto& pair : config.pairs) {
-        if (!name || pair.name == *name) {
-          result |= syncHere(pair, force);
+        if (name && pair.name != *name) {
+          continue;
         }
+        if (!name && paused.contains(pair.name)) {
+          std::println("{} {}", term::paint(pair.name, term::Bold), term::paint("is paused; skipped", term::Grey));
+          continue;
+        }
+        if (stopRequested.load()) {
+          break;
+        }
+        result |= syncHere(pair, force);
       }
       return result;
     }
-    if ((command == "pause" || command == "resume") && args.size() >= 2) {
-      const auto& pair = need(args[1]);
-      auto paused = readPaused();
-      command == "pause" ? (void)paused.insert(pair.name) : (void)paused.erase(pair.name);
-      writePaused(paused);
-      request(pair.name, command);
-      std::println("{} {}.", pair.name, command == "pause" ? "paused" : "resumed");
-      return 0;
-    }
     if (command == "log") {
+      const auto parsed = parseArgs(args, {"-n"}, {"-f"});
+      words(parsed, 0, 1, "log [NAME] [-n N] [-f]");
       std::optional<std::string> name;
-      if (args.size() >= 2 && !args[1].starts_with("-")) {
-        name = need(args[1]).name;
+      if (!parsed.words.empty()) {
+        name = need(parsed.words[0]).name;
       }
-      return followLog(name, static_cast<std::size_t>(std::stoul(option("-n").value_or("40"))), flag("-f"));
+      const int count = number(parsed.value("-n").value_or("40"), "-n");
+      if (count < 0) {
+        throw std::runtime_error("-n must not be negative");
+      }
+      return followLog(name, static_cast<std::size_t>(count), parsed.has("-f"));
     }
   } catch (const std::exception& error) {
     std::println(stderr, "navette: {}", error.what());

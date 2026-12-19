@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -836,31 +837,79 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     const auto baseDir = stateDir / "base";
     auto state = loadState(stateFile);
 
-    // This side: every syncable file and its hash.
-    std::map<std::string, std::string> local; // path -> hash
+    // This side: every syncable file and its hash. The folder must be there and readable:
+    // a missing folder (an unplugged drive) would otherwise look like every file deleted.
     std::error_code error;
-    for (auto it = fs::recursive_directory_iterator(vault, fs::directory_options::skip_permission_denied, error);
-         it != fs::recursive_directory_iterator(); it.increment(error)) {
-      if (error) {
-        break;
-      }
-      const auto relative = fs::relative(it->path(), vault).generic_string();
-      if (!options.include(it->is_directory() ? relative + "/" : relative)) {
-        if (it->is_directory()) {
-          it.disable_recursion_pending();
-        }
-        continue;
-      }
-      if (it->is_regular_file()) {
-        // Same size and change time as when last hashed: the hash still holds.
-        const auto [size, mtime] = stamp(it->path());
-        const auto known = state.find(relative);
-        local[relative] = known != state.end() && known->second.size == size && known->second.mtime == mtime
-                                  && !known->second.hash.empty()
-                              ? known->second.hash
-                              : sha256File(it->path());
-      }
+    if (!fs::is_directory(vault, error)) {
+      throw std::runtime_error("The local folder does not exist: " + vault.string());
     }
+    std::map<std::string, std::string> local; // path -> hash
+    std::map<std::string, std::pair<std::int64_t, std::int64_t>> scanned; // path -> size, mtime
+    // Folders (ending in '/') and files that could not be read: left alone on both sides, as
+    // their files would otherwise look deleted.
+    std::vector<std::string> unreadable;
+    const auto skipped = [&unreadable](const std::string& path) {
+      return std::ranges::any_of(unreadable, [&path](const std::string& item) {
+        return path == item || (item.ends_with('/') && path.starts_with(item));
+      });
+    };
+    const auto unreadableHere = [&](const std::string& path, const std::string& why) {
+      unreadable.push_back(path);
+      report.events.push_back({Event::Kind::Error, path, "could not be read here, so it was left alone: " + why});
+      if (report.error.empty()) {
+        report.error = std::format("“{}” could not be read here, so it was left alone.", path);
+      }
+    };
+    std::function<void(const fs::path&, const std::string&)> walk = [&](const fs::path& folder,
+                                                                          const std::string& prefix) {
+      std::error_code failure;
+      fs::directory_iterator it(folder, failure);
+      for (; !failure && it != fs::directory_iterator(); it.increment(failure)) {
+        const auto relative = prefix + it->path().filename().string();
+        std::error_code ignored;
+        const auto type = it->status(ignored).type(); // through symbolic links, as before
+        if (ignored && type != fs::file_type::not_found) {
+          // Listed but not looked at (a folder without search permission): never "deleted".
+          if (options.include(relative) || options.include(relative + "/")) {
+            unreadableHere(relative, ignored.message());
+          }
+          continue;
+        }
+        if (type == fs::file_type::directory) {
+          // Not into linked folders: a link could lead outside or loop.
+          if (!it->is_symlink(ignored) && options.include(relative + "/")) {
+            walk(it->path(), relative + "/");
+          }
+        } else if (type == fs::file_type::regular && options.include(relative)) {
+          // Same size and modification time as when last hashed: the hash still holds. The stamp is
+          // taken before reading, so an edit made while hashing is seen next time.
+          const auto stamped = stamp(it->path());
+          const auto known = state.find(relative);
+          if (known != state.end() && known->second.size == stamped.first && known->second.mtime == stamped.second
+              && !known->second.hash.empty()) {
+            local[relative] = known->second.hash;
+          } else {
+            try {
+              local[relative] = sha256File(it->path());
+            } catch (const std::exception&) {
+              const int code = errno;
+              if (fs::exists(it->path(), ignored) || ignored) {
+                unreadableHere(relative, std::strerror(code));
+              }
+              continue; // gone meanwhile: really not here
+            }
+          }
+          scanned[relative] = stamped;
+        }
+      }
+      if (failure) {
+        if (prefix.empty()) {
+          throw std::runtime_error(std::format("Could not read the local folder: {}", failure.message()));
+        }
+        unreadableHere(prefix, failure.message());
+      }
+    };
+    walk(vault, "");
     std::map<std::string, RemoteFile> there;
     for (auto& file : remote.list()) {
       there[file.path] = file;
@@ -875,6 +924,9 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     std::vector<std::pair<std::string, Step>> plan;
     int deletions = 0;
     for (const auto& path : paths) {
+      if (skipped(path)) {
+        continue;
+      }
       const auto l = local.find(path);
       const auto r = there.find(path);
       const auto s = state.find(path);
@@ -907,11 +959,16 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         plan.emplace_back(path, step);
       }
     }
-    // Something wiping most files (a broken mount, an emptied folder) should not spread.
+    // Something wiping most files (a broken mount, an emptied folder) should not spread. A side
+    // that is empty while the last sync saw files is that case however few files there were.
     const auto total = std::max<std::size_t>(local.size(), there.size());
-    if (!allowMassDelete && deletions > 5 && static_cast<std::size_t>(deletions) * 4 > total) {
-      report.error = std::format("Sync stopped: {} files would be deleted. Check both sides, then run "
-                                 "`navette sync --force NAME`.", deletions);
+    const bool emptied = state.size() >= 2 && (local.empty() || there.empty()) && unreadable.empty();
+    if (!allowMassDelete && deletions > 0 && (emptied || (deletions > 5 && static_cast<std::size_t>(deletions) * 4 > total))) {
+      report.error = std::format("Sync stopped: {} {} would be deleted{}. Check both sides, then run "
+                                 "`navette sync NAME --force`.",
+                                 deletions, deletions == 1 ? "file" : "files",
+                                 !emptied ? "" : local.empty() ? " on the server, as the local folder is empty"
+                                                               : " here, as the server's folder is empty");
       return report;
     }
 

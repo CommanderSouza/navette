@@ -8,6 +8,7 @@
 #include <format>
 #include <glib.h>
 #include <map>
+#include <unistd.h>
 
 using namespace navette::sync;
 namespace fs = std::filesystem;
@@ -144,6 +145,43 @@ int main() {
   }
   check(report.conflicts == 1 && read(fresh / "Note.md") == "newer on the server\n"
             && other.files["Note.md"].first == "newer on the server\n" && kept, "first sync keeps the server's version");
+
+  // A side that is suddenly empty (an unplugged drive, an emptied mount) never spreads, even
+  // with only a few files, and a missing folder stops the run before anything happens.
+  {
+    const auto small = root / "small";
+    MemoryRemote server;
+    write(small / "a.md", "a\n");
+    write(small / "b.md", "b\n");
+    run(small, root / "small-state", server, options);
+    fs::remove(small / "a.md");
+    fs::remove(small / "b.md");
+    report = run(small, root / "small-state", server, options);
+    check(!report.error.empty() && server.files.size() == 2, "an emptied folder deletes nothing on the server");
+    fs::remove_all(small);
+    report = run(small, root / "small-state", server, options);
+    check(!report.error.empty() && server.files.size() == 2, "a missing folder deletes nothing on the server");
+  }
+
+  // A folder that cannot be read is left alone: its files never look deleted.
+  if (geteuid() != 0) {
+    const auto locked = root / "locked";
+    MemoryRemote server;
+    for (int i = 0; i < 3; ++i) {
+      write(locked / std::format("Open/{}.md", i), "x\n");
+    }
+    write(locked / "Closed/secret.md", "s\n");
+    write(locked / "Listed/seen.md", "s\n");
+    run(locked, root / "locked-state", server, options);
+    fs::permissions(locked / "Closed", fs::perms::none);
+    fs::permissions(locked / "Listed", fs::perms::owner_read); // names readable, files not
+    report = run(locked, root / "locked-state", server, options);
+    fs::permissions(locked / "Closed", fs::perms::owner_all);
+    fs::permissions(locked / "Listed", fs::perms::owner_all);
+    check(server.files.contains("Closed/secret.md") && server.files.contains("Listed/seen.md")
+              && !report.error.empty() && report.deletedThere == 0,
+          "an unreadable folder's files stay on the server");
+  }
 
   fs::remove_all(root);
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

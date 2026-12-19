@@ -506,6 +506,9 @@ WebDav::Response WebDav::request(const std::string& method, const std::string& p
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
   }
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+  // An https server is never followed to plain http, where the password would cross unencrypted.
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, m_url.starts_with("https://") ? "https" : "http,https");
   if (download) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &toFile);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, download);
@@ -799,15 +802,19 @@ std::string WebDav::put(const std::string& path, std::string_view data, const st
   if (response.status < 200 || response.status >= 300) {
     throw std::runtime_error(std::format("Uploading “{}” failed ({}).", path, response.status));
   }
-  if (!response.etag.empty()) {
-    return response.etag;
+  return !response.etag.empty() ? response.etag : etagOf(path);
+}
+
+std::string WebDav::etagOf(const std::string& path) {
+  // The server did not say in its answer to the upload: ask about that one file.
+  static constexpr std::string_view query =
+      R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>)";
+  const auto response = request("PROPFIND", path, query, {"Depth: 0", "Content-Type: application/xml; charset=utf-8"});
+  if (response.status != 207) {
+    return {};
   }
-  for (const auto& file : list()) { // the server did not say; ask
-    if (file.path == path) {
-      return file.etag;
-    }
-  }
-  return {};
+  const auto items = parseMultistatus(response.body);
+  return items.empty() ? std::string{} : items.front().etag;
 }
 
 std::string Remote::getFile(const std::string& path, const fs::path& target) {
@@ -873,15 +880,7 @@ std::string WebDav::putFile(const std::string& path, const fs::path& source, con
   if (response.status < 200 || response.status >= 300) {
     throw std::runtime_error(std::format("Uploading “{}” failed ({}).", path, response.status));
   }
-  if (!response.etag.empty()) {
-    return response.etag;
-  }
-  for (const auto& found : list()) {
-    if (found.path == path) {
-      return found.etag;
-    }
-  }
-  return {};
+  return !response.etag.empty() ? response.etag : etagOf(path);
 }
 
 void WebDav::remove(const std::string& path, const std::string& ifMatch) {

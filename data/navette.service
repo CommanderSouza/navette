@@ -1,6 +1,6 @@
 [Unit]
 Description=Navette: two-way WebDAV folder sync
-Documentation=man:navette(1)
+Documentation=https://git.disroot.org/souzaricardo/navette
 After=network-online.target
 Wants=network-online.target
 

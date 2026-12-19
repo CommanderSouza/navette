@@ -44,6 +44,7 @@ int columnsOf(const std::string& value) {
 std::string fit(const std::string& value, int width, bool keepEnd = false) {
   if (width <= 0) return {};
   if (columnsOf(value) <= width) return value;
+  if (width == 1) return "…";
   // Cut on character boundaries; paths keep their end, where the name is.
   std::vector<std::size_t> starts;
   for (std::size_t i = 0; i < value.size(); ++i) {

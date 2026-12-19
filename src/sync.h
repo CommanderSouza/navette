@@ -74,6 +74,7 @@ private:
                    std::FILE* upload = nullptr, std::int64_t uploadSize = 0);
   std::string urlFor(const std::string& path) const;
   void makeFolders(const std::string& path);
+  std::string etagOf(const std::string& path);
   std::string m_url;
   std::string m_prefix;
   std::string m_user;

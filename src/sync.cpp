@@ -104,23 +104,47 @@ std::vector<std::string_view> lines(std::string_view text) {
   return out;
 }
 
-// For each base line, the index of the line it matches in `other` (longest common subsequence), or -1.
-std::vector<int> matchLines(const std::vector<std::string_view>& base, const std::vector<std::string_view>& other) {
-  const std::size_t n = base.size();
-  const std::size_t m = other.size();
-  std::vector<std::vector<std::uint32_t>> table(n + 1, std::vector<std::uint32_t>(m + 1, 0));
+// For each base line, the index of the line it matches in `other` (longest common subsequence),
+// or -1. Lines shared at the start and the end are matched directly; nothing when the part in
+// between is too large to compare in reasonable memory, so the caller keeps both versions.
+std::optional<std::vector<int>> matchLines(const std::vector<std::string_view>& base,
+                                           const std::vector<std::string_view>& other) {
+  constexpr std::size_t cellLimit = 16'000'000; // 64 MB of table
+  std::vector<int> match(base.size(), -1);
+  std::size_t head = 0;
+  while (head < base.size() && head < other.size() && base[head] == other[head]) {
+    match[head] = static_cast<int>(head);
+    ++head;
+  }
+  std::size_t tail = 0;
+  while (tail < base.size() - head && tail < other.size() - head
+         && base[base.size() - 1 - tail] == other[other.size() - 1 - tail]) {
+    match[base.size() - 1 - tail] = static_cast<int>(other.size() - 1 - tail);
+    ++tail;
+  }
+  const std::size_t n = base.size() - head - tail;
+  const std::size_t m = other.size() - head - tail;
+  if (n == 0 || m == 0) {
+    return match;
+  }
+  if ((n + 1) * (m + 1) > cellLimit) {
+    return std::nullopt;
+  }
+  const auto b = [&](std::size_t i) { return base[head + i]; };
+  const auto o = [&](std::size_t j) { return other[head + j]; };
+  std::vector<std::uint32_t> table((n + 1) * (m + 1), 0);
+  const auto at = [&](std::size_t i, std::size_t j) -> std::uint32_t& { return table[i * (m + 1) + j]; };
   for (std::size_t i = n; i-- > 0;) {
     for (std::size_t j = m; j-- > 0;) {
-      table[i][j] = base[i] == other[j] ? table[i + 1][j + 1] + 1 : std::max(table[i + 1][j], table[i][j + 1]);
+      at(i, j) = b(i) == o(j) ? at(i + 1, j + 1) + 1 : std::max(at(i + 1, j), at(i, j + 1));
     }
   }
-  std::vector<int> match(n, -1);
   for (std::size_t i = 0, j = 0; i < n && j < m;) {
-    if (base[i] == other[j]) {
-      match[i] = static_cast<int>(j);
+    if (b(i) == o(j)) {
+      match[head + i] = static_cast<int>(head + j);
       ++i;
       ++j;
-    } else if (table[i + 1][j] >= table[i][j + 1]) {
+    } else if (at(i + 1, j) >= at(i, j + 1)) {
       ++i;
     } else {
       ++j;
@@ -320,8 +344,13 @@ std::optional<std::string> merge3(std::string_view base, std::string_view local,
   const auto b = lines(base);
   const auto l = lines(local);
   const auto r = lines(remote);
-  const auto ml = matchLines(b, l);
-  const auto mr = matchLines(b, r);
+  const auto matchedL = matchLines(b, l);
+  const auto matchedR = matchLines(b, r);
+  if (!matchedL || !matchedR) {
+    return std::nullopt; // too large to compare line by line: both versions are kept
+  }
+  const auto& ml = *matchedL;
+  const auto& mr = *matchedR;
   std::string out;
   std::size_t i = 0;
   std::size_t pl = 0;

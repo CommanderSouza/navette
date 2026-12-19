@@ -82,6 +82,23 @@ int main() {
   check(merge3("a\n", "a\nb\n", "a\nb\n") == "a\nb\n", "same change on both sides");
   check(merge3("a\nb\n", "a\nb\nlocal\n", "remote\na\nb\n") == "remote\na\nb\nlocal\n", "additions at both ends");
 
+  {
+    // Long files with many changes merge without huge memory: shared ends are matched first,
+    // and a middle too large to compare gives up, keeping both versions.
+    std::string base;
+    for (int i = 0; i < 60000; ++i) {
+      base += std::format("line {}\n", i);
+    }
+    auto mine = "top\n" + base;
+    auto theirs = base + "bottom\n";
+    check(merge3(base, mine, theirs) == "top\n" + base + "bottom\n", "a long file merges");
+    std::string scrambled;
+    for (int i = 0; i < 60000; ++i) {
+      scrambled += std::format("other {}\n", i);
+    }
+    check(!merge3(base, scrambled, "x\n" + base), "a long file rewritten whole is kept twice, not merged");
+  }
+
   gchar* dir = g_dir_make_tmp("carnet-sync-XXXXXX", nullptr);
   const fs::path root(dir);
   g_free(dir);

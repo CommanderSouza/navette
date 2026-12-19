@@ -7,7 +7,7 @@ license=('GPL-3.0-or-later')
 depends=('glib2' 'json-glib' 'curl' 'libsecret' 'ncurses' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
 optdepends=('kitty: launch the Navette TUI from the desktop')
 makedepends=('meson' 'ninja' 'pkgconf' 'tomlplusplus')
-checkdepends=('desktop-file-utils')
+checkdepends=('desktop-file-utils' 'python')
 source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 

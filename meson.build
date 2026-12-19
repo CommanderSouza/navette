@@ -21,7 +21,7 @@ core_lib = static_library('navette-core', ['src/sync.cpp', 'src/config.cpp', 'sr
 core_dep = declare_dependency(link_with: core_lib, include_directories: include_directories('src'),
   dependencies: core_deps)
 
-executable('navette',
+navette = executable('navette',
   ['src/main.cpp', 'src/daemon.cpp', 'src/tui.cpp'],
   dependencies: [core_dep, dependency('ncursesw'), dependency('threads')],
   install: true,
@@ -34,3 +34,7 @@ install_data('LICENSE', install_dir: get_option('datadir') / 'licenses/navette')
 
 test('sync', executable('sync-test', 'tests/sync.cpp', dependencies: [core_dep]))
 test('config', executable('config-test', 'tests/config.cpp', dependencies: [core_dep]))
+python = find_program('python3', required: false)
+if python.found()
+  test('end-to-end', python, args: [files('tests/end_to_end.py'), navette], timeout: 120)
+endif

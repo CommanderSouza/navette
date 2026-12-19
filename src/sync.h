@@ -125,7 +125,8 @@ struct Options {
 
 std::string sha256(std::string_view data);
 std::optional<std::string> merge3(std::string_view base, std::string_view local, std::string_view remote);
-std::string conflictName(std::string_view path);
+// "Folder/Note (conflict 2026-12-19 1530).md"; from `copy` 2 on, its number follows the time.
+std::string conflictName(std::string_view path, int copy = 1);
 const char* kindName(Event::Kind kind);
 
 // One sync run. `state` holds hashes, ETags and the last synced copy of text files.

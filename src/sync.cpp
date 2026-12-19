@@ -46,6 +46,15 @@ void writeFile(const fs::path& path, std::string_view data) {
   }
 }
 
+// A file that replaces `old` keeps its permissions, such as a script's execute bit.
+void keepMode(const fs::path& old, const fs::path& replacement) {
+  std::error_code error;
+  const auto status = fs::status(old, error);
+  if (!error && fs::exists(status)) {
+    fs::permissions(replacement, status.permissions(), error);
+  }
+}
+
 // SHA-256 of a file read in pieces, so a large file never sits in memory.
 std::string sha256File(const fs::path& path) {
   std::FILE* file = std::fopen(path.c_str(), "rb");
@@ -354,12 +363,15 @@ std::optional<std::string> merge3(std::string_view base, std::string_view local,
   return out;
 }
 
-std::string conflictName(std::string_view path) {
+std::string conflictName(std::string_view path, int copy) {
   const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm local{};
   localtime_r(&now, &local);
-  const auto stamp = std::format("{:04}-{:02}-{:02} {:02}{:02}", local.tm_year + 1900, local.tm_mon + 1,
-                                 local.tm_mday, local.tm_hour, local.tm_min);
+  auto stamp = std::format("{:04}-{:02}-{:02} {:02}{:02}", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                           local.tm_hour, local.tm_min);
+  if (copy > 1) {
+    stamp += std::format(" {}", copy);
+  }
   const auto slash = path.rfind('/');
   const auto dot = path.rfind('.');
   if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash)) {
@@ -1036,6 +1048,30 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         fs::remove(baseDir / path, ignored);
       }
     };
+    // A file about to be replaced or trashed here must be as the scan found it: an edit made
+    // while the run went on wins, and the file syncs again next time. `part` goes if not.
+    const auto unchangedSinceScan = [&](const std::string& path, const fs::path& part) {
+      const auto found = scanned.find(path);
+      std::error_code missing;
+      const bool present = fs::exists(vault / path, missing);
+      const bool same = found == scanned.end() ? !present : present && stamp(vault / path) == found->second;
+      if (!same) {
+        if (!part.empty()) {
+          fs::remove(part, missing);
+        }
+        throw std::runtime_error("changed here during the sync; it syncs next time");
+      }
+    };
+    // A conflict copy's name that no file here or on the server has yet.
+    const auto freeConflictName = [&](const std::string& path) {
+      for (int copy = 1;; ++copy) {
+        auto name = conflictName(path, copy);
+        std::error_code ignored;
+        if (!fs::exists(vault / name, ignored) && !there.contains(name)) {
+          return name;
+        }
+      }
+    };
     std::size_t done = 0;
     // Saved along the way too, so a run cut short (a reboot, a crash) resumes where it was.
     auto saved = std::chrono::steady_clock::now();
@@ -1047,39 +1083,64 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         switch (step) {
         case Step::Upload: {
           const auto r = there.find(path);
+          const auto stamped = stamp(file); // before reading: an edit during the upload is seen next time
           const auto hash = sha256File(file);
           const auto etag = remote.putFile(path, file, r != there.end() ? r->second.etag : std::string{});
-          state[path] = withStamp(file, {hash, etag});
+          state[path] = {hash, etag, stamped.first, stamped.second};
           saveBaseFile(path, file);
           ++report.uploaded;
           report.events.push_back({Event::Kind::Upload, path, {}, r == there.end()});
           break;
         }
         case Step::Download: {
-          std::string etag;
           const bool created = !fs::exists(file, error);
           // Into a part file first: a cut connection never leaves half a file in place.
           const fs::path part = file.string() + ".navette.part";
-          etag = remote.getFile(path, part);
+          auto etag = remote.getFile(path, part);
+          if (etag.empty()) {
+            etag = there[path].etag;
+          }
+          const auto hash = sha256File(part);
+          unchangedSinceScan(path, part);
+          keepMode(file, part);
+          const auto stamped = stamp(part); // a rename keeps size and modification time
           fs::rename(part, file);
-          state[path] = withStamp(file, {sha256File(file), etag.empty() ? there[path].etag : etag});
+          state[path] = {hash, etag, stamped.first, stamped.second};
           saveBaseFile(path, file);
           ++report.downloaded;
           report.events.push_back({Event::Kind::Download, path, {}, created});
           break;
         }
         case Step::DeleteHere: {
-          // Into the desktop Trash, so it can be brought back.
-          GFile* gfile = g_file_new_for_path(file.c_str());
-          GError* trashError = nullptr;
-          const bool trashed = options.trashToDesktop && g_file_trash(gfile, nullptr, &trashError);
-          g_object_unref(gfile);
-          if (!trashed) {
+          unchangedSinceScan(path, {});
+          // Into the desktop Trash, so it can be brought back. Deleted for good only where
+          // this file system has no Trash.
+          bool trashed = false;
+          if (options.trashToDesktop) {
+            GFile* gfile = g_file_new_for_path(file.c_str());
+            GError* trashError = nullptr;
+            trashed = g_file_trash(gfile, nullptr, &trashError);
+            g_object_unref(gfile);
+            if (!trashed && !g_error_matches(trashError, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED)) {
+              std::string message = trashError ? trashError->message : "unknown error";
+              g_clear_error(&trashError);
+              throw std::runtime_error("could not be moved to the Trash: " + message);
+            }
             g_clear_error(&trashError);
-            fs::remove(file); // no Trash on this file system
+          }
+          if (!trashed) {
+            fs::remove(file);
           }
           state.erase(path);
           fs::remove(baseDir / path, error);
+          // A folder emptied by deletions from the server goes too, as it did there.
+          for (auto slash = path.rfind('/'); slash != std::string::npos && slash > 0; slash = path.rfind('/', slash - 1)) {
+            std::error_code notEmpty;
+            const auto folder = vault / path.substr(0, slash);
+            if (!fs::is_empty(folder, notEmpty) || notEmpty || !fs::remove(folder, notEmpty)) {
+              break;
+            }
+          }
           ++report.deletedHere;
           report.events.push_back({Event::Kind::DeletedHere, path, trashed ? "moved to Trash" : "deleted"});
           break;
@@ -1110,27 +1171,34 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
             if (etag.empty()) {
               etag = there[path].etag;
             }
-            if (sha256File(part) == sha256File(file)) {
+            const auto stamped = stamp(file);
+            const auto mine = sha256File(file);
+            const auto theirs = sha256File(part);
+            if (theirs == mine) {
               fs::remove(part, error);
-              state[path] = withStamp(file, {sha256File(file), etag});
+              state[path] = {mine, etag, stamped.first, stamped.second};
               break;
             }
-            const auto copy = conflictName(path);
+            unchangedSinceScan(path, part);
+            const auto copy = freeConflictName(path);
             if (!known) {
+              keepMode(file, part);
               fs::rename(file, vault / copy);
+              const auto placed = stamp(part);
               fs::rename(part, file);
               report.events.push_back({Event::Kind::Conflict, path, "this device's version kept as " + copy});
-              state[path] = withStamp(file, {sha256File(file), etag});
+              state[path] = {theirs, etag, placed.first, placed.second};
               ++report.conflicts;
               break;
             }
             fs::rename(part, vault / copy);
             report.events.push_back({Event::Kind::Conflict, path, "server version kept as " + copy});
             const auto newEtag = remote.putFile(path, file, etag);
-            state[path] = withStamp(file, {sha256File(file), newEtag});
+            state[path] = {mine, newEtag, stamped.first, stamped.second};
             ++report.conflicts;
             break;
           }
+          const auto stamped = stamp(file);
           const auto mine = readFile(file);
           std::string etag;
           const auto theirs = remote.get(path, etag);
@@ -1138,36 +1206,49 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
             etag = there[path].etag;
           }
           if (mine == theirs) {
-            state[path] = withStamp(vault / path, {sha256(mine), etag});
+            state[path] = {sha256(mine), etag, stamped.first, stamped.second};
             saveBase(path, mine);
             break;
           }
+          // What was read must still be the file before it is replaced.
+          const auto replace = [&](std::string_view data) {
+            if (stamp(file) != stamped) {
+              throw std::runtime_error("changed here during the sync; it syncs next time");
+            }
+            const auto mode = fs::status(file, error).permissions();
+            writeFile(file, data);
+            if (!error) {
+              fs::permissions(file, mode, error);
+            }
+            return withStamp(file, {sha256(data), {}});
+          };
           std::optional<std::string> merged;
           if (mergeable(mine) && mergeable(theirs) && fs::exists(baseDir / path)) {
             merged = merge3(readFile(baseDir / path), mine, theirs);
           }
           if (merged) {
-            writeFile(file, *merged);
-            const auto newEtag = remote.put(path, *merged, etag);
-            state[path] = withStamp(vault / path, {sha256(*merged), newEtag});
+            auto entry = replace(*merged);
+            entry.etag = remote.put(path, *merged, etag);
+            state[path] = entry;
             saveBase(path, *merged);
             ++report.merged;
             report.events.push_back({Event::Kind::Merged, path, "changed on both sides, merged"});
           } else if (!known) {
-            const auto copy = conflictName(path);
+            const auto copy = freeConflictName(path);
             writeFile(vault / copy, mine);
-            writeFile(file, theirs);
+            auto entry = replace(theirs);
+            entry.etag = etag;
+            state[path] = entry;
             report.events.push_back({Event::Kind::Conflict, path, "this device's version kept as " + copy});
-            state[path] = withStamp(vault / path, {sha256(theirs), etag});
             saveBase(path, theirs);
             ++report.conflicts;
           } else {
             // Keep both: the server's version beside this one, which goes up as the file.
-            const auto copy = conflictName(path);
+            const auto copy = freeConflictName(path);
             writeFile(vault / copy, theirs);
             report.events.push_back({Event::Kind::Conflict, path, "server version kept as " + copy});
             const auto newEtag = remote.put(path, mine, etag);
-            state[path] = withStamp(vault / path, {sha256(mine), newEtag});
+            state[path] = {sha256(mine), newEtag, stamped.first, stamped.second};
             saveBase(path, mine);
             ++report.conflicts;
           }

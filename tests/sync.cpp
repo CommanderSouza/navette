@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <glib.h>
 #include <map>
 #include <unistd.h>
@@ -27,6 +28,7 @@ class MemoryRemote final : public Remote {
 public:
   std::map<std::string, std::pair<std::string, std::string>> files; // path -> data, etag
   int next = 1;
+  std::function<void()> during; // runs inside each transfer, like an edit made meanwhile
   void set(const std::string& path, std::string data) { files[path] = {std::move(data), std::format("e{}", next++)}; }
   std::vector<RemoteFile> list() override {
     std::vector<RemoteFile> out;
@@ -38,6 +40,9 @@ public:
     return out;
   }
   std::string get(const std::string& path, std::string& etag) override {
+    if (during) {
+      during();
+    }
     etag = files.at(path).second;
     return files.at(path).first;
   }
@@ -47,6 +52,9 @@ public:
       throw std::runtime_error("precondition failed");
     }
     set(path, std::string(data));
+    if (during) {
+      during();
+    }
     return files[path].second;
   }
   void remove(const std::string& path, const std::string&) override { files.erase(path); }
@@ -161,6 +169,58 @@ int main() {
     fs::remove_all(small);
     report = run(small, root / "small-state", server, options);
     check(!report.error.empty() && server.files.size() == 2, "a missing folder deletes nothing on the server");
+  }
+
+  // Edits made while a run goes on are never lost or missed.
+  {
+    const auto busy = root / "busy";
+    const auto busyState = root / "busy-state";
+    MemoryRemote server;
+    write(busy / "Note.md", "one\n");
+    run(busy, busyState, server, options);
+    server.set("Note.md", "server edit\n");
+    server.during = [&] { write(busy / "Note.md", "typed meanwhile\n"); };
+    report = run(busy, busyState, server, options);
+    server.during = nullptr;
+    check(read(busy / "Note.md") == "typed meanwhile\n" && !report.error.empty(), "a download never replaces an edit made meanwhile");
+    run(busy, busyState, server, options); // both changed: kept side by side
+    write(busy / "Other.md", "first\n");
+    server.during = [&] { write(busy / "Other.md", "second, longer\n"); };
+    run(busy, busyState, server, options);
+    server.during = nullptr;
+    run(busy, busyState, server, options);
+    check(server.files["Other.md"].first == "second, longer\n", "an edit made during an upload goes up next time");
+  }
+
+  // Two conflicts on one file within a minute keep both copies; a replaced file keeps its mode;
+  // a folder emptied on the server goes here too.
+  {
+    const auto twice = root / "twice";
+    const auto twiceState = root / "twice-state";
+    MemoryRemote server;
+    write(twice / "Folder/Script.sh", "echo hi\n");
+    write(twice / "Folder/Gone.md", "gone\n");
+    write(twice / "Folder/Sub/Gone too.md", "gone\n");
+    write(twice / "Keep.md", "keep\n");
+    fs::permissions(twice / "Folder/Script.sh", fs::perms::owner_exec, fs::perm_options::add);
+    run(twice, twiceState, server, options);
+    for (const auto* text : {"1", "2"}) {
+      write(twice / "Keep.md", std::format("mine {}\n", text));
+      server.set("Keep.md", std::format("theirs {}\n", text));
+      run(twice, twiceState, server, options);
+    }
+    int copies = 0;
+    for (const auto& entry : fs::directory_iterator(twice)) {
+      copies += entry.path().filename().string().starts_with("Keep (conflict ");
+    }
+    check(copies == 2, "each conflict keeps its own copy");
+    server.set("Folder/Script.sh", "echo hello\n");
+    run(twice, twiceState, server, options);
+    check((fs::status(twice / "Folder/Script.sh").permissions() & fs::perms::owner_exec) != fs::perms::none,
+          "a downloaded file keeps its execute bit");
+    server.files.erase("Folder/Sub/Gone too.md");
+    run(twice, twiceState, server, options);
+    check(!fs::exists(twice / "Folder/Sub") && fs::exists(twice / "Folder"), "a folder emptied on the server goes");
   }
 
   // A pair pointed at another server starts over: nothing looks deleted.

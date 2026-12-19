@@ -9,7 +9,9 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <format>
 #include <map>
@@ -26,10 +28,6 @@ namespace {
 
 constexpr std::uint32_t watchMask = IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO
                                     | IN_DELETE_SELF | IN_ATTRIB;
-
-struct Result {
-  sync::Report report;
-};
 
 // Progress shared by a running sync with the main loop, which copies it into status.json.
 struct Live {
@@ -53,6 +51,8 @@ struct Worker {
   bool running = false;
   bool again = false;
   bool force = false;
+  unsigned run = 0; // which run is under way, so a late result never lands on a newer one
+  std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
   std::thread thread;
 };
 
@@ -61,13 +61,14 @@ public:
   int run();
 
 private:
-  void load();
+  void load(const Config& config);
   void unload();
+  void reload();
   void watchTree(Worker& worker, const std::string& relative);
   void onChange(Worker& worker);
   void schedule(Worker& worker, int seconds);
   void startSync(Worker& worker);
-  void finishSync(Worker& worker, sync::Report report);
+  void finishSync(const std::string& name, unsigned run, sync::Report report);
   void readRequests();
   void setState(const std::string& name, const std::string& state);
   Worker* find(const std::string& name);
@@ -80,6 +81,8 @@ private:
   guint m_controlSource = 0;
   int m_configWatch = -1;
   int m_requestWatch = -1;
+  unsigned m_runs = 0;
+  std::string m_configError; // the last one logged, so an unchanged mistake is logged once
 };
 
 Worker* Daemon::find(const std::string& name) {
@@ -194,10 +197,15 @@ void Daemon::startSync(Worker& worker) {
     setState(worker.pair.name, "error");
     return;
   }
+  if (worker.watches.empty()) {
+    watchTree(worker, ""); // the folder was away (an unplugged drive) and is back
+  }
   if (worker.thread.joinable()) {
     worker.thread.join();
   }
   worker.running = true;
+  worker.run = ++m_runs;
+  m_status.pairs[worker.pair.name].started = now();
   setState(worker.pair.name, "syncing");
   const auto password = loadPassword(worker.pair).value_or(std::string{});
   const bool force = std::exchange(worker.force, false);
@@ -224,42 +232,76 @@ void Daemon::startSync(Worker& worker) {
     }
     return G_SOURCE_CONTINUE;
   }, new Ticket{this, worker.pair.name}, +[](gpointer data) { delete static_cast<Ticket*>(data); });
-  worker.thread = std::thread([this, pair = worker.pair, password, force, live = worker.live] {
-    const auto filter = [pair](std::string_view path) { return included(pair, path); };
-    sync::WebDav remote(pair.remote, pair.user, password, filter);
-    remote.useListingCache(pairState(pair.name) / "listing.json", filterKey(pair));
-    sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true};
-    options.identity = pairIdentity(pair);
-    options.progress = [live](const sync::Progress& progress) {
-      std::lock_guard lock(live->mutex);
-      live->done = progress.done;
-      live->total = progress.total;
-      live->current = progress.path;
-      live->changed = true;
-    };
-    auto report = sync::run(pair.local, pairState(pair.name), remote, options);
+  worker.thread = std::thread([this, pair = worker.pair, password, force, live = worker.live,
+                               cancel = worker.cancel, run = worker.run] {
+    sync::Report report;
+    try {
+      const auto filter = [pair](std::string_view path) { return included(pair, path); };
+      sync::WebDav remote(pair.remote, pair.user, password, filter);
+      remote.useListingCache(pairState(pair.name) / "listing.json", filterKey(pair));
+      remote.setCancel(cancel.get());
+      sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true};
+      options.identity = pairIdentity(pair);
+      options.cancel = cancel.get();
+      options.progress = [live](const sync::Progress& progress) {
+        std::lock_guard lock(live->mutex);
+        live->done = progress.done;
+        live->total = progress.total;
+        live->current = progress.path;
+        live->changed = true;
+      };
+      report = sync::run(pair.local, pairState(pair.name), remote, options);
+    } catch (const std::exception& failure) {
+      report.error = failure.what();
+    }
     struct Delivery {
       Daemon* daemon;
       std::string name;
+      unsigned run;
       sync::Report report;
     };
     g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer data) -> gboolean {
       auto* delivery = static_cast<Delivery*>(data);
-      if (auto* target = delivery->daemon->find(delivery->name)) {
-        delivery->daemon->finishSync(*target, std::move(delivery->report));
-      }
+      delivery->daemon->finishSync(delivery->name, delivery->run, std::move(delivery->report));
       return G_SOURCE_REMOVE;
-    }, new Delivery{this, pair.name, std::move(report)}, +[](gpointer data) { delete static_cast<Delivery*>(data); });
+    }, new Delivery{this, pair.name, run, std::move(report)}, +[](gpointer data) { delete static_cast<Delivery*>(data); });
   });
 }
 
-void Daemon::finishSync(Worker& worker, sync::Report report) {
-  worker.running = false;
-  if (worker.liveSource) {
-    g_source_remove(worker.liveSource);
-    worker.liveSource = 0;
+void Daemon::finishSync(const std::string& name, unsigned run, sync::Report report) {
+  // The file actions happened whatever became of the pair since: they always go in the log.
+  for (const auto& notice : report.notices) {
+    appendLog({0, name, "info", "", notice});
   }
-  auto& status = m_status.pairs[worker.pair.name];
+  auto& status = m_status.pairs[name];
+  const bool sameError = !report.error.empty() && report.error == status.lastError;
+  for (const auto& event : report.events) {
+    if (sameError && event.kind == sync::Event::Kind::Error) {
+      continue; // already in the log from the last run
+    }
+    // Transfers say whether the file is new or changed, for colours in log and TUI.
+    const bool transfer = event.kind == sync::Event::Kind::Upload || event.kind == sync::Event::Kind::Download;
+    appendLog({0, name, sync::kindName(event.kind), event.path,
+               transfer && event.detail.empty() ? std::string(event.created ? "new" : "edit") : event.detail});
+  }
+  const int changes = report.uploaded + report.downloaded + report.deletedHere + report.deletedThere + report.merged;
+  if (changes > 0 || (!report.error.empty() && !sameError)) {
+    appendLog({0, name, report.error.empty() ? "sync" : "error", "",
+               report.error.empty()
+                   ? std::format("{} up, {} down, {} deleted, {} merged, {} conflicts", report.uploaded,
+                                 report.downloaded, report.deletedHere + report.deletedThere, report.merged,
+                                 report.conflicts)
+                   : report.error});
+  }
+  auto* worker = find(name);
+  if (!worker || !worker->running || worker->run != run) {
+    return; // a run of a pair since reloaded or removed
+  }
+  worker->running = false;
+  if (worker->liveSource) {
+    g_source_remove(worker->liveSource);
+    worker->liveSource = 0;
+  }
   status.done = 0;
   status.total = 0;
   status.current.clear();
@@ -269,44 +311,20 @@ void Daemon::finishSync(Worker& worker, sync::Report report) {
   status.deleted = report.deletedHere + report.deletedThere;
   status.conflicts = report.conflicts;
   status.lastError = report.error;
-  if (report.error.empty()) {
+  if (report.error.empty() && !report.cancelled) {
     status.lastSync = status.lastRun;
   }
-  for (const auto& notice : report.notices) {
-    appendLog({0, worker.pair.name, "info", "", notice});
-  }
-  for (const auto& event : report.events) {
-    // Transfers say whether the file is new or changed, for colours in log and TUI.
-    const bool transfer = event.kind == sync::Event::Kind::Upload || event.kind == sync::Event::Kind::Download;
-    appendLog({0, worker.pair.name, sync::kindName(event.kind), event.path,
-               transfer && event.detail.empty() ? std::string(event.created ? "new" : "edit") : event.detail});
-  }
-  const int changes = report.uploaded + report.downloaded + report.deletedHere + report.deletedThere + report.merged;
-  if (changes > 0 || !report.error.empty()) {
-    appendLog({0, worker.pair.name, report.error.empty() ? "sync" : "error", "",
-               report.error.empty()
-                   ? std::format("{} up, {} down, {} deleted, {} merged, {} conflicts", report.uploaded,
-                                 report.downloaded, report.deletedHere + report.deletedThere, report.merged,
-                                 report.conflicts)
-                   : report.error});
-  }
-  setState(worker.pair.name, report.error.empty() ? "idle" : "error");
+  const bool paused = m_paused.contains(name);
+  setState(name, paused ? "paused" : report.error.empty() ? "idle" : "error");
   // Files written by the sync itself show up as changes; another run settles them.
-  if (std::exchange(worker.again, false)) {
-    schedule(worker, 2);
-  } else if (!report.error.empty() && worker.pair.interval > 30) {
-    schedule(worker, 30); // the server may be back sooner than the next check
+  if (std::exchange(worker->again, false)) {
+    schedule(*worker, 2);
+  } else if (!report.error.empty() && worker->pair.interval > 30) {
+    schedule(*worker, 30); // the server may be back sooner than the next check
   }
 }
 
-void Daemon::load() {
-  Config config;
-  try {
-    config = loadConfig();
-  } catch (const std::exception& error) {
-    appendLog({0, "", "error", "", error.what()});
-    std::println(stderr, "navette: {}", error.what());
-  }
+void Daemon::load(const Config& config) {
   m_paused = readPaused();
   std::map<std::string, PairStatus> kept;
   for (const auto& pair : config.pairs) {
@@ -351,6 +369,11 @@ void Daemon::load() {
 }
 
 void Daemon::unload() {
+  // Running syncs stop between files (a transfer under way is cut), so a reload or a stop
+  // never waits for a long run to finish.
+  for (auto& worker : m_workers) {
+    worker->cancel->store(true);
+  }
   for (auto& worker : m_workers) {
     for (const guint source : {worker->ioSource, worker->debounce, worker->periodic, worker->liveSource}) {
       if (source) {
@@ -365,7 +388,25 @@ void Daemon::unload() {
     }
   }
   m_workers.clear();
-  // Finished syncs still queued for the old workers find no worker by name and do nothing.
+  // Results still queued for the old workers are logged and change nothing else.
+}
+
+void Daemon::reload() {
+  // A mistake in the file keeps the pairs as they are: an edit in progress never stops syncing.
+  Config config;
+  try {
+    config = loadConfig();
+  } catch (const std::exception& error) {
+    if (m_configError != error.what()) {
+      m_configError = error.what();
+      appendLog({0, "", "error", "", std::format("{}; keeping the pairs as they were", error.what())});
+    }
+    return;
+  }
+  m_configError.clear();
+  appendLog({0, "", "info", "", "configuration reloaded"});
+  unload();
+  load(config);
 }
 
 void Daemon::readRequests() {
@@ -385,15 +426,21 @@ void Daemon::readRequests() {
       }
     }
   }
+  // Read them all first: acting on one can take a while.
+  std::vector<fs::path> files;
   std::error_code error;
-  for (const auto& entry : fs::directory_iterator(requestsDir(), error)) {
+  for (fs::directory_iterator it(requestsDir(), error); !error && it != fs::directory_iterator(); it.increment(error)) {
+    files.push_back(it->path());
+  }
+  std::ranges::sort(files); // oldest first: names start with the time
+  for (const auto& file : files) {
     gchar* data = nullptr;
-    if (!g_file_get_contents(entry.path().c_str(), &data, nullptr, nullptr)) {
+    if (!g_file_get_contents(file.c_str(), &data, nullptr, nullptr)) {
       continue;
     }
     std::string text = data;
     g_free(data);
-    fs::remove(entry.path(), error);
+    fs::remove(file, error);
     const auto space = text.find(' ');
     const auto action = text.substr(0, space);
     auto name = space == std::string::npos ? std::string("*") : text.substr(space + 1);
@@ -417,17 +464,18 @@ void Daemon::readRequests() {
       }
       continue;
     }
+    if (action != "sync" && action != "force") {
+      continue;
+    }
     for (auto& worker : m_workers) {
       if (name == "*" || worker->pair.name == name) {
-        worker->force = action == "force";
+        worker->force = worker->force || action == "force";
         startSync(*worker);
       }
     }
   }
   if (reload) {
-    appendLog({0, "", "info", "", "configuration reloaded"});
-    unload();
-    load();
+    this->reload();
   }
 }
 
@@ -465,7 +513,15 @@ int Daemon::run() {
     return G_SOURCE_CONTINUE;
   }, this);
   appendLog({0, "", "info", "", std::format("daemon started (pid {})", getpid())});
-  load();
+  Config config;
+  try {
+    config = loadConfig();
+  } catch (const std::exception& error) {
+    m_configError = error.what();
+    appendLog({0, "", "error", "", error.what()});
+    std::println(stderr, "navette: {}", error.what());
+  }
+  load(config);
   readRequests(); // requests left while it was not running
   g_main_loop_run(m_loop);
   unload();

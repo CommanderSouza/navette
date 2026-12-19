@@ -67,16 +67,22 @@ Status readStatus() {
     JsonObject* object = json_node_get_object(root);
     status.pid = static_cast<int>(json_object_get_int_member_with_default(object, "pid", 0));
     status.updated = json_object_get_int_member_with_default(object, "updated", 0);
-    if (json_object_has_member(object, "pairs")) {
-      JsonObject* pairs = json_object_get_object_member(object, "pairs");
+    JsonNode* pairsNode = json_object_get_member(object, "pairs");
+    if (pairsNode && JSON_NODE_HOLDS_OBJECT(pairsNode)) {
+      JsonObject* pairs = json_node_get_object(pairsNode);
       GList* names = json_object_get_members(pairs);
       for (GList* it = names; it; it = it->next) {
         const char* name = static_cast<const char*>(it->data);
-        JsonObject* item = json_object_get_object_member(pairs, name);
+        JsonNode* itemNode = json_object_get_member(pairs, name);
+        if (!itemNode || !JSON_NODE_HOLDS_OBJECT(itemNode)) {
+          continue;
+        }
+        JsonObject* item = json_node_get_object(itemNode);
         PairStatus pair;
         pair.state = json_object_get_string_member_with_default(item, "state", "idle");
         pair.lastSync = json_object_get_int_member_with_default(item, "last_sync", 0);
         pair.lastRun = json_object_get_int_member_with_default(item, "last_run", 0);
+        pair.started = json_object_get_int_member_with_default(item, "started", 0);
         pair.lastError = json_object_get_string_member_with_default(item, "last_error", "");
         pair.uploaded = static_cast<int>(json_object_get_int_member_with_default(item, "uploaded", 0));
         pair.downloaded = static_cast<int>(json_object_get_int_member_with_default(item, "downloaded", 0));
@@ -103,6 +109,7 @@ void writeStatus(const Status& status) {
     json_object_set_string_member(item, "state", pair.state.c_str());
     json_object_set_int_member(item, "last_sync", pair.lastSync);
     json_object_set_int_member(item, "last_run", pair.lastRun);
+    json_object_set_int_member(item, "started", pair.started);
     json_object_set_string_member(item, "last_error", pair.lastError.c_str());
     json_object_set_int_member(item, "uploaded", pair.uploaded);
     json_object_set_int_member(item, "downloaded", pair.downloaded);
@@ -244,7 +251,10 @@ std::set<std::string> readPaused() {
   if (JsonNode* root = parse(readFile(stateDir() / "paused.json"), parser); root && JSON_NODE_HOLDS_ARRAY(root)) {
     JsonArray* array = json_node_get_array(root);
     for (guint i = 0; i < json_array_get_length(array); ++i) {
-      out.insert(json_array_get_string_element(array, i));
+      JsonNode* node = json_array_get_element(array, i);
+      if (JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING) {
+        out.insert(json_node_get_string(node));
+      }
     }
   }
   if (parser) {

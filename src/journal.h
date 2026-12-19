@@ -18,6 +18,7 @@ struct PairStatus {
   std::string state = "idle"; // idle, syncing, paused, error, waiting
   std::int64_t lastSync = 0;  // unix seconds of the last successful sync
   std::int64_t lastRun = 0;
+  std::int64_t started = 0;   // unix seconds when the current or last run started
   std::string lastError;
   int uploaded = 0;           // totals of the last run
   int downloaded = 0;

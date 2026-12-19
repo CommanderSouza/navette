@@ -214,6 +214,7 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
     }
   };
   sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true, .dryRun = dryRun};
+  options.identity = pairIdentity(pair);
   options.progress = [&](const sync::Progress& progress) {
     if (progress.event && !dryRun) {
       clearLine();
@@ -241,6 +242,12 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   };
   const auto report = sync::run(pair.local, pairState(pair.name), remote, options);
   clearLine();
+  for (const auto& notice : report.notices) {
+    std::println("  {}", term::paint(notice, term::Soft));
+    if (!dryRun) {
+      appendLog({0, pair.name, "info", "", notice});
+    }
+  }
   if (dryRun) {
     for (const auto& event : report.events) {
       std::println("{}", eventLine(sync::kindName(event.kind), event.created, event.path,

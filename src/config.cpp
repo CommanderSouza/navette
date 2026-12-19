@@ -190,6 +190,14 @@ bool included(const Pair& pair, std::string_view path) {
   return true;
 }
 
+std::string pairIdentity(const Pair& pair) {
+  auto remote = pair.remote;
+  while (remote.ends_with('/')) {
+    remote.pop_back();
+  }
+  return pair.local.lexically_normal().string() + "\n" + remote;
+}
+
 std::string filterKey(const Pair& pair) {
   std::string key = pair.hidden ? "hidden" : "visible";
   for (const auto& pattern : pair.ignore) {

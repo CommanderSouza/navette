@@ -163,6 +163,23 @@ int main() {
     check(!report.error.empty() && server.files.size() == 2, "a missing folder deletes nothing on the server");
   }
 
+  // A pair pointed at another server starts over: nothing looks deleted.
+  {
+    const auto moved = root / "moved";
+    MemoryRemote first;
+    MemoryRemote second;
+    for (int i = 0; i < 8; ++i) {
+      write(moved / std::format("{}.md", i), "x\n");
+    }
+    auto withIdentity = options;
+    withIdentity.identity = "moved\nhttps://one.example/dav";
+    run(moved, root / "moved-state", first, withIdentity);
+    withIdentity.identity = "moved\nhttps://two.example/dav";
+    report = run(moved, root / "moved-state", second, withIdentity);
+    check(report.error.empty() && report.deletedHere == 0 && fs::exists(moved / "0.md") && second.files.size() == 8
+              && !report.notices.empty(), "another server: compared, not deleted");
+  }
+
   // A folder that cannot be read is left alone: its files never look deleted.
   if (geteuid() != 0) {
     const auto locked = root / "locked";

@@ -138,18 +138,24 @@ std::pair<std::int64_t, std::int64_t> stamp(const fs::path& file) {
   return {size, static_cast<std::int64_t>(time)};
 }
 
-std::map<std::string, Entry> loadState(const fs::path& file) {
+// `identity` gets what the state was saved for, empty when Navette 0.2 saved it.
+std::map<std::string, Entry> loadState(const fs::path& file, std::string& identity) {
   std::map<std::string, Entry> out;
   JsonParser* parser = json_parser_new();
   if (json_parser_load_from_file(parser, file.c_str(), nullptr)) {
     JsonNode* root = json_parser_get_root(parser);
     JsonObject* object = root && JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
-    JsonObject* files = object && json_object_has_member(object, "files") ? json_object_get_object_member(object, "files")
-                                                                          : nullptr;
+    identity = object ? json_object_get_string_member_with_default(object, "pair", "") : "";
+    JsonNode* filesNode = object ? json_object_get_member(object, "files") : nullptr;
+    JsonObject* files = filesNode && JSON_NODE_HOLDS_OBJECT(filesNode) ? json_node_get_object(filesNode) : nullptr;
     GList* members = files ? json_object_get_members(files) : nullptr;
     for (GList* it = members; it; it = it->next) {
       const char* path = static_cast<const char*>(it->data);
-      JsonObject* item = json_object_get_object_member(files, path);
+      JsonNode* node = json_object_get_member(files, path);
+      JsonObject* item = node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : nullptr;
+      if (!item) {
+        continue;
+      }
       out[path] = {json_object_get_string_member_with_default(item, "hash", ""),
                    json_object_get_string_member_with_default(item, "etag", ""),
                    json_object_get_int_member_with_default(item, "size", -1),
@@ -161,7 +167,7 @@ std::map<std::string, Entry> loadState(const fs::path& file) {
   return out;
 }
 
-void saveState(const fs::path& file, const std::map<std::string, Entry>& state) {
+void saveState(const fs::path& file, const std::string& identity, const std::map<std::string, Entry>& state) {
   JsonObject* files = json_object_new();
   for (const auto& [path, entry] : state) {
     JsonObject* item = json_object_new();
@@ -173,6 +179,7 @@ void saveState(const fs::path& file, const std::map<std::string, Entry>& state) 
   }
   JsonObject* object = json_object_new();
   json_object_set_int_member(object, "version", 1);
+  json_object_set_string_member(object, "pair", identity.c_str());
   json_object_set_object_member(object, "files", files);
   JsonNode* root = json_node_new(JSON_NODE_OBJECT);
   json_node_take_object(root, object);
@@ -835,7 +842,20 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       return entry;
     };
     const auto baseDir = stateDir / "base";
-    auto state = loadState(stateFile);
+    std::string savedFor;
+    auto state = loadState(stateFile, savedFor);
+    const auto identity = options.identity.empty() ? savedFor : options.identity;
+    if (!savedFor.empty() && savedFor != identity && !state.empty()) {
+      // The pair now points at another folder or server: what was synced with the old one says
+      // nothing about this one, and would make its files look deleted.
+      state.clear();
+      if (!options.dryRun) {
+        std::error_code ignored;
+        fs::remove_all(baseDir, ignored);
+      }
+      report.notices.emplace_back("The pair's folder or server changed, so this sync starts over: files on both "
+                                  "sides are compared, and nothing is deleted.");
+    }
 
     // This side: every syncable file and its hash. The folder must be there and readable:
     // a missing folder (an unplugged drive) would otherwise look like every file deleted.
@@ -1165,11 +1185,11 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       tell({.phase = Progress::Phase::Working, .done = done, .total = plan.size(), .path = path,
             .event = report.events.size() > eventsBefore ? &report.events.back() : nullptr});
       if (std::chrono::steady_clock::now() - saved > std::chrono::seconds(10)) {
-        saveState(stateFile, state);
+        saveState(stateFile, identity, state);
         saved = std::chrono::steady_clock::now();
       }
     }
-    saveState(stateFile, state);
+    saveState(stateFile, identity, state);
     tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
   } catch (const std::exception& failure) {
     report.error = failure.what();

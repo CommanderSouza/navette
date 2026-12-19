@@ -229,6 +229,7 @@ void Daemon::startSync(Worker& worker) {
     sync::WebDav remote(pair.remote, pair.user, password, filter);
     remote.useListingCache(pairState(pair.name) / "listing.json", filterKey(pair));
     sync::Options options{.include = filter, .allowMassDelete = force, .trashToDesktop = true};
+    options.identity = pairIdentity(pair);
     options.progress = [live](const sync::Progress& progress) {
       std::lock_guard lock(live->mutex);
       live->done = progress.done;
@@ -270,6 +271,9 @@ void Daemon::finishSync(Worker& worker, sync::Report report) {
   status.lastError = report.error;
   if (report.error.empty()) {
     status.lastSync = status.lastRun;
+  }
+  for (const auto& notice : report.notices) {
+    appendLog({0, worker.pair.name, "info", "", notice});
   }
   for (const auto& event : report.events) {
     // Transfers say whether the file is new or changed, for colours in log and TUI.

@@ -108,7 +108,8 @@ struct Report {
   int merged = 0;
   int conflicts = 0;
   std::vector<Event> events;
-  std::string error; // empty on success
+  std::vector<std::string> notices; // worth a line in the log, not errors
+  std::string error;                // empty on success
 };
 
 struct Options {
@@ -116,6 +117,9 @@ struct Options {
   bool allowMassDelete = false; // otherwise more than a quarter of the files (and over 5) stops the run
   bool trashToDesktop = true;   // files deleted on the server go to the desktop Trash
   bool dryRun = false;          // only report what would happen; change nothing on either side
+  // What the state belongs to (the local folder and the server's address): when it changes,
+  // the old state is dropped and the run starts over, comparing files without deleting any.
+  std::string identity;
   std::function<void(const Progress&)> progress; // optional
 };
 

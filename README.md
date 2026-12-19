@@ -22,19 +22,28 @@ entry and icon. Part of the Noctalia family of apps.
   the server's version is kept beside yours as `name (conflict DATE).ext`. Nothing is lost.
   A file that differs on both sides before Navette has ever synced it (a new pair or device)
   keeps the server's version, with yours beside it, so a stale copy never replaces a newer one.
-- A file deleted on one side is deleted on the other; locally it goes to the desktop Trash.
-  If one run would delete more than a quarter of the files, it stops and waits for
-  `navette sync --force NAME`.
+- A file deleted on one side is deleted on the other; locally it goes to the desktop Trash
+  (deleted for good only on a file system without one), and a folder the server emptied goes
+  too. If one run would delete more than a quarter of the files, or every file of one side
+  (an unplugged drive, an emptied folder), it stops and waits for `navette sync NAME --force`.
+- A file edited while a sync runs keeps the edit: it is never replaced or trashed under you,
+  and syncs on the next run. A folder or file that cannot be read is left alone on both sides
+  and reported, never taken for deleted. A replaced file keeps its permissions.
+- Each conflict copy gets its own name, so a second conflict never overwrites the first.
+- Changing a pair's `local` or `remote` makes its next sync start over: both sides are
+  compared and nothing is deleted. Changing `ignore` or `hidden` never deletes the files it
+  now leaves out.
 - Files of any size: transfers stream to and from disk (downloads land in a `.navette.part`
   file and move into place when complete), and hashes are computed in pieces.
-- Checks are cheap: an unchanged local file (same size and change time) is not read again,
+- Checks are cheap: an unchanged local file (same size and modification time) is not read again,
   one connection serves a whole run, and on Nextcloud, whose folder ETags change whenever
   anything inside changes, only folders that changed are listed again; a quiet check is a
   single request.
 - Hidden files and folders are left out unless the pair sets `hidden = true`; editor leftovers
   (`*~`, `*.swp`, `*.part`) always are, plus the pair's `ignore` patterns.
+- Names from the server that would lead outside the folder (`..`) are refused.
 - Passwords stay in the keyring (Secret Service). Use an app password where the server has
-  them.
+  them; an `https://` pair is never redirected to plain `http://`.
 
 ## Commands
 
@@ -42,7 +51,7 @@ entry and icon. Part of the Noctalia family of apps.
 navette add NAME LOCAL URL --user USER   pair a folder (asks for the password)
 navette login NAME                       store or replace the password
 navette status                           pairs, states, last syncs, errors
-navette sync [NAME] [--force]            sync now
+navette sync [NAME] [--force]            sync now (--force: past the mass-delete stop)
 navette sync NAME --dry-run              show what a sync would do, changing nothing
 navette pause NAME / resume NAME
 navette log [NAME] [-n N] [-f]           activity, optionally following it
@@ -56,18 +65,32 @@ green for new files, yellow for edits, red for deletions, magenta for merges. `n
 shows each file as it moves and a progress bar with the count and time; `navette status` shows
 the bar for a pair the daemon is syncing. `NO_COLOR` turns colours off.
 
-Start the service with `systemctl --user enable --now navette`. With it running, `navette sync
-NAME` asks the daemon and follows its run live; without it, the sync runs in the terminal.
+Options can go before or after the pair's name. Start the service with
+`systemctl --user enable --now navette`. With it running, `navette sync NAME` asks the daemon
+and follows its run live; without it, the sync runs in the terminal, where Ctrl+C stops it
+between files (what is left syncs next time). Only one sync of a pair runs at a time. A
+mistake in `config.toml` keeps the daemon's pairs as they were until the file reads again.
 
-In `navette tui`: ↑↓ or j/k (or a click) select a pair, Tab (or a click) moves to the activity, the mouse wheel scrolls the panel under the pointer, `s` syncs the pair, `S`
-all of them, `p` pauses or resumes, `f` forces a sync past the mass-delete guard, `a` shows
-every pair's activity, `r` reloads the config, `q` quits.
+In `navette tui`:
+
+| Key | Action |
+| --- | --- |
+| ↑ ↓, `j` `k`, click | select a pair (or scroll the activity when it has focus) |
+| Tab, Shift+Tab, click | move between the pairs and the activity |
+| Page Up, Page Down, mouse wheel | scroll the activity (the wheel scrolls the panel under the pointer) |
+| `s` / `S` | sync the selected pair / every pair |
+| `p` | pause or resume the selected pair |
+| `f` | force a sync past the mass-delete stop (asks first: `y` goes ahead) |
+| `a` | show every pair's activity, or only the selected pair's |
+| `r` | reload the config |
+| `q`, Esc | quit |
 
 ## Files
 
 - `~/.config/navette/config.toml`: the pairs (written by `navette add`, editable by hand; the
   daemon reloads it on save).
-- `~/.local/state/navette/`: `status.json`, `log.jsonl` and each pair's sync state.
+- `~/.local/state/navette/`: `status.json`, `log.jsonl` and each pair's sync state (kept
+  private, as it holds copies of synced text files for merging).
 
 ```toml
 [[pair]]
@@ -84,6 +107,7 @@ ignore = ["*.tmp", "node_modules"]
 
 `tests/webdav_server.py ROOT [PORT] [PREFIX]` serves a folder over WebDAV (standard library
 Python, no login), with Nextcloud-like folder ETags, to try Navette without a real server.
+`meson test` uses it too (when `python3` is there) for an end-to-end test in a throwaway home.
 
 ## Build
 

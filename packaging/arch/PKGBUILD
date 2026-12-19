@@ -1,6 +1,6 @@
 pkgname=navette
-pkgver=0.2.2
-pkgrel=3
+pkgver=0.3.0
+pkgrel=1
 pkgdesc='Two-way WebDAV folder sync daemon that reacts to changes, with a TUI'
 arch=('x86_64')
 license=('GPL-3.0-or-later')

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -51,6 +52,8 @@ public:
   // (hidden files, ignore patterns): a listing made for another address or under other
   // rules is never reused.
   void useListingCache(std::filesystem::path file, std::string filterKey);
+  // A transfer under way stops soon after `*flag` turns true.
+  void setCancel(const std::atomic<bool>* flag) { m_cancel = flag; }
   std::vector<RemoteFile> list() override;
   // Asks the server about the folder itself: throws when the login or the address is wrong.
   void check();
@@ -79,6 +82,7 @@ private:
   void* m_curl = nullptr; // one connection for every request of a run
   std::filesystem::path m_cacheFile;
   std::string m_cacheKey;
+  const std::atomic<bool>* m_cancel = nullptr;
 };
 
 // One file action, for the log.
@@ -110,6 +114,7 @@ struct Report {
   std::vector<Event> events;
   std::vector<std::string> notices; // worth a line in the log, not errors
   std::string error;                // empty on success
+  bool cancelled = false;           // stopped early on request: the rest syncs next time
 };
 
 struct Options {
@@ -120,6 +125,7 @@ struct Options {
   // What the state belongs to (the local folder and the server's address): when it changes,
   // the old state is dropped and the run starts over, comparing files without deleting any.
   std::string identity;
+  const std::atomic<bool>* cancel = nullptr; // optional: when it turns true, stop between files
   std::function<void(const Progress&)> progress; // optional
 };
 

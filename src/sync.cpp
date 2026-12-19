@@ -3,6 +3,9 @@
 #include <curl/curl.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -524,6 +527,14 @@ WebDav::Response WebDav::request(const std::string& method, const std::string& p
   if (method == "GET") {
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
   }
+  if (m_cancel) {
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, m_cancel);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+                     +[](void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                       return static_cast<const std::atomic<bool>*>(flag)->load() ? 1 : 0;
+                     });
+  }
   curl_slist* list = nullptr;
   for (const auto& line : headers) {
     list = curl_slist_append(list, line.c_str());
@@ -532,11 +543,16 @@ WebDav::Response WebDav::request(const std::string& method, const std::string& p
   const CURLcode code = curl_easy_perform(curl);
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
   curl_slist_free_all(list);
+  if (code == CURLE_ABORTED_BY_CALLBACK) {
+    throw std::runtime_error("Stopped before it finished.");
+  }
   if (code != CURLE_OK) {
     throw std::runtime_error(std::format("Could not reach the server: {}", curl_easy_strerror(code)));
   }
   if (response.status == 401) {
-    throw std::runtime_error("The server refused the username or password.");
+    throw std::runtime_error(m_password.empty()
+                                 ? "The server asks for a password, and none is stored (navette login NAME)."
+                                 : "The server refused the username or password.");
   }
   response.etag = cleanEtag(response.etag);
   return response;
@@ -898,6 +914,27 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       }
     };
     tell({});
+    std::error_code error;
+    // One run per pair at a time (the daemon, a `navette sync` in a terminal): two would act on
+    // the same files from the same state. The state holds copies of the files: private.
+    int lock = -1;
+    struct Unlock {
+      int& fd;
+      ~Unlock() {
+        if (fd >= 0) {
+          close(fd);
+        }
+      }
+    } unlock{lock};
+    if (!options.dryRun) {
+      fs::create_directories(stateDir);
+      fs::permissions(stateDir, fs::perms::owner_all, error);
+      lock = open((stateDir / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        report.error = "Another sync of this pair is running; this one did nothing.";
+        return report;
+      }
+    }
     const auto stateFile = stateDir / "state.json";
     const auto withStamp = [](const fs::path& file, Entry entry) {
       const auto [size, mtime] = stamp(file);
@@ -923,7 +960,6 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
 
     // This side: every syncable file and its hash. The folder must be there and readable:
     // a missing folder (an unplugged drive) would otherwise look like every file deleted.
-    std::error_code error;
     if (!fs::is_directory(vault, error)) {
       throw std::runtime_error("The local folder does not exist: " + vault.string());
     }
@@ -1131,7 +1167,12 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     std::size_t done = 0;
     // Saved along the way too, so a run cut short (a reboot, a crash) resumes where it was.
     auto saved = std::chrono::steady_clock::now();
+    const auto cancelled = [&options] { return options.cancel && options.cancel->load(); };
     for (const auto& [path, step] : plan) {
+      if (cancelled()) {
+        report.cancelled = true;
+        break;
+      }
       tell({.phase = Progress::Phase::Working, .done = done, .total = plan.size(), .path = path});
       const auto eventsBefore = report.events.size();
       try {
@@ -1313,6 +1354,10 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         case Step::None: break;
         }
       } catch (const std::exception& failure) {
+        if (cancelled()) {
+          report.cancelled = true;
+          break; // the transfer was stopped on request: not an error
+        }
         report.events.push_back({Event::Kind::Error, path, failure.what()});
         if (report.error.empty()) {
           report.error = failure.what(); // keep going; the rest may still sync

@@ -9,6 +9,8 @@
 #include <functional>
 #include <glib.h>
 #include <map>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 using namespace navette::sync;
@@ -258,6 +260,26 @@ int main() {
     everything.include = [](std::string_view) { return true; };
     report = run(inside, root / "inside-state", server, everything);
     check(!fs::exists(root / "escaped.md") && fs::exists(inside / "ok.md"), "no file written outside the folder");
+  }
+
+  // One run per pair at a time, and a run asked to stop stops between files.
+  {
+    const auto shared = root / "shared";
+    const auto sharedState = root / "shared-state";
+    MemoryRemote server;
+    write(shared / "a.md", "a\n");
+    fs::create_directories(sharedState);
+    const int held = open((sharedState / "lock").c_str(), O_RDWR | O_CREAT, 0600);
+    flock(held, LOCK_EX);
+    report = run(shared, sharedState, server, options);
+    close(held);
+    check(!report.error.empty() && server.files.empty(), "a second run of a pair waits its turn");
+    std::atomic<bool> stop = true;
+    auto stopping = options;
+    stopping.cancel = &stop;
+    report = run(shared, sharedState, server, stopping);
+    check(report.cancelled && report.error.empty() && server.files.empty(), "a stopped run changes nothing more");
+    check((fs::status(sharedState).permissions() & fs::perms::others_all) == fs::perms::none, "the state is private");
   }
 
   // A pair pointed at another server starts over: nothing looks deleted.

@@ -58,6 +58,28 @@ void keepMode(const fs::path& old, const fs::path& replacement) {
   }
 }
 
+// Moves a file into the desktop Trash, so it can be brought back; deletes it for good only
+// where the file system has no Trash, or when `trash` is false. Returns whether it was trashed.
+bool discard(const fs::path& file, bool trash) {
+  if (trash) {
+    GFile* gfile = g_file_new_for_path(file.c_str());
+    GError* error = nullptr;
+    const bool trashed = g_file_trash(gfile, nullptr, &error);
+    g_object_unref(gfile);
+    if (trashed) {
+      return true;
+    }
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED)) {
+      std::string message = error ? error->message : "unknown error";
+      g_clear_error(&error);
+      throw std::runtime_error("could not be moved to the Trash: " + message);
+    }
+    g_clear_error(&error);
+  }
+  fs::remove(file);
+  return false;
+}
+
 // SHA-256 of a file read in pieces, so a large file never sits in memory.
 std::string sha256File(const fs::path& path) {
   std::FILE* file = std::fopen(path.c_str(), "rb");
@@ -430,6 +452,83 @@ std::string conflictName(std::string_view path, int copy) {
   return std::format("{} (conflict {}){}", path.substr(0, dot), stamp, path.substr(dot));
 }
 
+std::optional<std::string> conflictOriginal(std::string_view path) {
+  // "NAME (conflict YYYY-MM-DD HHMM[ N])[.EXT]" in the last part of the path.
+  static constexpr std::string_view mark = " (conflict ";
+  const auto slash = path.rfind('/');
+  const auto start = path.rfind(mark);
+  if (start == std::string_view::npos || (slash != std::string_view::npos && start < slash)
+      || start == (slash == std::string_view::npos ? 0 : slash + 1)) {
+    return std::nullopt;
+  }
+  const auto close = path.find(')', start);
+  if (close == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const auto inside = path.substr(start + mark.size(), close - start - mark.size());
+  const auto digits = [](std::string_view text) {
+    return !text.empty() && std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; });
+  };
+  // "2026-12-19 1530", then maybe " 2".
+  if (inside.size() < 15 || !digits(inside.substr(0, 4)) || inside[4] != '-' || !digits(inside.substr(5, 2))
+      || inside[7] != '-' || !digits(inside.substr(8, 2)) || inside[10] != ' ' || !digits(inside.substr(11, 4))
+      || (inside.size() > 15 && (inside[15] != ' ' || !digits(inside.substr(16))))) {
+    return std::nullopt;
+  }
+  const auto rest = path.substr(close + 1);
+  if (!rest.empty() && (!rest.starts_with('.') || rest.size() == 1)) {
+    return std::nullopt;
+  }
+  return std::string(path.substr(0, start)) + std::string(rest);
+}
+
+std::vector<Conflict> conflicts(const fs::path& local, const Filter& include) {
+  std::vector<Conflict> out;
+  std::function<void(const fs::path&, const std::string&)> walk = [&](const fs::path& folder, const std::string& prefix) {
+    std::error_code error;
+    for (fs::directory_iterator it(folder, error); !error && it != fs::directory_iterator(); it.increment(error)) {
+      const auto relative = prefix + it->path().filename().string();
+      std::error_code ignored;
+      const auto type = it->symlink_status(ignored).type(); // links are never synced
+      if (type == fs::file_type::directory && include(relative + "/")) {
+        walk(it->path(), relative + "/");
+      } else if (type == fs::file_type::regular && include(relative)) {
+        if (auto original = conflictOriginal(relative)) {
+          out.push_back({relative, std::move(*original)});
+        }
+      }
+    }
+  };
+  walk(local, "");
+  std::ranges::sort(out, {}, &Conflict::copy);
+  return out;
+}
+
+void resolveConflict(const fs::path& local, const Conflict& conflict, bool useCopy, bool trash) {
+  if (!safePath(conflict.copy) || conflictOriginal(conflict.copy) != conflict.original) {
+    throw std::runtime_error(std::format("“{}” is not a conflict copy", conflict.copy));
+  }
+  const auto copy = local / conflict.copy;
+  const auto original = local / conflict.original;
+  std::error_code error;
+  if (fs::symlink_status(copy, error).type() != fs::file_type::regular) {
+    throw std::runtime_error(std::format("“{}” is not here any more", conflict.copy));
+  }
+  if (!useCopy) {
+    discard(copy, trash);
+    return;
+  }
+  const auto there = fs::symlink_status(original, error).type();
+  if (there != fs::file_type::not_found && there != fs::file_type::regular) {
+    throw std::runtime_error(std::format("“{}” is not a file", conflict.original));
+  }
+  if (there == fs::file_type::regular) {
+    keepMode(original, copy);
+    discard(original, trash);
+  }
+  fs::rename(copy, original);
+}
+
 WebDav::WebDav(std::string url, std::string user, std::string password, Filter include)
     : m_url(std::move(url)), m_user(std::move(user)), m_password(std::move(password)), m_include(std::move(include)) {
   static const bool initialised = [] { return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; }();
@@ -668,6 +767,29 @@ void saveListing(const fs::path& file, const std::string& key, const std::map<st
 
 } // namespace
 
+std::optional<std::string> WebDav::relative(const std::string& href) const {
+  // hrefs may be absolute URLs or paths, escaped.
+  auto path = href;
+  if (const auto scheme = path.find("://"); scheme != std::string::npos) {
+    const auto slash = path.find('/', scheme + 3);
+    path = slash == std::string::npos ? "/" : path.substr(slash);
+  }
+  char* decoded = g_uri_unescape_string(path.c_str(), nullptr);
+  if (!decoded) {
+    return std::nullopt; // not a name a file can have here
+  }
+  path = decoded;
+  g_free(decoded);
+  if (!path.starts_with(m_prefix)) {
+    return std::nullopt;
+  }
+  path.erase(0, m_prefix.size());
+  while (path.ends_with('/')) {
+    path.pop_back();
+  }
+  return path;
+}
+
 std::vector<RemoteFile> WebDav::list() {
   static constexpr std::string_view query =
       R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/>)"
@@ -715,25 +837,11 @@ std::vector<RemoteFile> WebDav::list() {
     }
     FolderListing listing;
     for (const auto& item : parseMultistatus(response.body)) {
-      // hrefs may be absolute URLs or paths, escaped; make them relative to the folder.
-      auto href = item.href;
-      if (const auto scheme = href.find("://"); scheme != std::string::npos) {
-        const auto slash = href.find('/', scheme + 3);
-        href = slash == std::string::npos ? "/" : href.substr(slash);
-      }
-      char* decoded = g_uri_unescape_string(href.c_str(), nullptr);
-      if (!decoded) {
-        continue; // not a name a file can have here
-      }
-      std::string path = decoded;
-      g_free(decoded);
-      if (!path.starts_with(m_prefix)) {
+      const auto found = relative(item.href);
+      if (!found) {
         continue;
       }
-      path.erase(0, m_prefix.size());
-      while (path.ends_with('/')) {
-        path.pop_back();
-      }
+      const auto& path = *found;
       if (path == folder) {
         listing.etag = item.etag; // the folder itself
         continue;
@@ -890,6 +998,42 @@ void WebDav::remove(const std::string& path, const std::string& ifMatch) {
   }
 }
 
+bool WebDav::removeFolder(const std::string& path) {
+  // Look first, without the pair's rules: a folder that still holds anything (a file left out
+  // here, another device's new file) stays. The DELETE is guarded by the folder's ETag, which
+  // changes as soon as anything arrives in it.
+  static constexpr std::string_view query =
+      R"(<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>)";
+  const auto listing = request("PROPFIND", path + "/", query, {"Depth: 1", "Content-Type: application/xml; charset=utf-8"});
+  if (listing.status == 404) {
+    return true;
+  }
+  if (listing.status != 207) {
+    throw std::runtime_error(std::format("The server answered {} when looking into “{}”.", listing.status, path));
+  }
+  std::string etag;
+  for (const auto& item : parseMultistatus(listing.body)) {
+    const auto found = relative(item.href);
+    if (found && *found == path) {
+      etag = item.etag;
+    } else {
+      return false;
+    }
+  }
+  std::vector<std::string> guard;
+  if (!etag.empty()) {
+    guard.push_back(std::format("If-Match: \"{}\"", etag));
+  }
+  const auto response = request("DELETE", path + "/", {}, guard);
+  if (response.status == 412) {
+    return false;
+  }
+  if (response.status != 204 && response.status != 200 && response.status != 404) {
+    throw std::runtime_error(std::format("Deleting the folder “{}” on the server failed ({}).", path, response.status));
+  }
+  return true;
+}
+
 const char* kindName(Event::Kind kind) {
   switch (kind) {
   case Event::Kind::Upload: return "upload";
@@ -967,10 +1111,17 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     // Folders (ending in '/') and files that could not be read: left alone on both sides, as
     // their files would otherwise look deleted.
     std::vector<std::string> unreadable;
-    const auto skipped = [&unreadable](const std::string& path) {
+    // Symbolic links are never followed or synced, like the Nextcloud client: what they point
+    // to could be outside the folder. Left alone on both sides, so nothing is written through
+    // them or deleted because of them.
+    auto& links = report.links;
+    const auto skipped = [&unreadable, &links](const std::string& path) {
       return std::ranges::any_of(unreadable, [&path](const std::string& item) {
-        return path == item || (item.ends_with('/') && path.starts_with(item));
-      });
+               return path == item || (item.ends_with('/') && path.starts_with(item));
+             })
+             || std::ranges::any_of(links, [&path](const std::string& link) {
+                  return path == link || (path.starts_with(link) && path[link.size()] == '/');
+                });
     };
     const auto unreadableHere = [&](const std::string& path, const std::string& why) {
       unreadable.push_back(path);
@@ -986,7 +1137,13 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       for (; !failure && it != fs::directory_iterator(); it.increment(failure)) {
         const auto relative = prefix + it->path().filename().string();
         std::error_code ignored;
-        const auto type = it->status(ignored).type(); // through symbolic links, as before
+        if (it->is_symlink(ignored)) {
+          if (options.include(relative) || options.include(relative + "/")) {
+            links.push_back(relative);
+          }
+          continue;
+        }
+        const auto type = it->status(ignored).type();
         if (ignored && type != fs::file_type::not_found) {
           // Listed but not looked at (a folder without search permission): never "deleted".
           if (options.include(relative) || options.include(relative + "/")) {
@@ -995,8 +1152,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           continue;
         }
         if (type == fs::file_type::directory) {
-          // Not into linked folders: a link could lead outside or loop.
-          if (!it->is_symlink(ignored) && options.include(relative + "/")) {
+          if (options.include(relative + "/")) {
             walk(it->path(), relative + "/");
           }
         } else if (type == fs::file_type::regular && options.include(relative)) {
@@ -1029,13 +1185,16 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       }
     };
     walk(vault, "");
+    std::ranges::sort(links);
     std::map<std::string, RemoteFile> there;
     for (auto& file : remote.list()) {
       if (!safePath(file.path)) {
         report.events.push_back({Event::Kind::Error, file.path, "the server listed a name that leads outside the folder; left alone"});
         continue;
       }
-      there[file.path] = file;
+      if (options.include(file.path)) { // the rules decide here too, whatever the server lists
+        there[file.path] = file;
+      }
     }
 
     std::set<std::string> paths;
@@ -1095,6 +1254,37 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       return report;
     }
 
+    // A folder deleted here goes on the server too, after its files: only a folder whose files
+    // were synced before (`deleted` holds those just deleted there), that is really missing here
+    // (not unreadable, not a link, not left out by the rules), and that holds nothing else
+    // there. The server checks the last part itself (WebDav::removeFolder). Deepest first.
+    const auto goneFolders = [&](const std::set<std::string>& deleted) {
+      std::set<std::string> folders;
+      for (const auto& path : deleted) {
+        for (auto slash = path.rfind('/'); slash != std::string::npos && slash > 0; slash = path.rfind('/', slash - 1)) {
+          folders.insert(path.substr(0, slash));
+        }
+      }
+      std::vector<std::string> out;
+      for (const auto& folder : folders) {
+        const auto prefix = folder + "/";
+        std::error_code ignored;
+        if (skipped(prefix) || skipped(folder) || !options.include(prefix)
+            || fs::symlink_status(vault / folder, ignored).type() != fs::file_type::not_found) {
+          continue;
+        }
+        bool remains = false;
+        for (auto it = there.lower_bound(prefix); it != there.end() && it->first.starts_with(prefix); ++it) {
+          remains |= !deleted.contains(it->first);
+        }
+        if (!remains) {
+          out.push_back(folder);
+        }
+      }
+      std::ranges::stable_sort(out, std::greater{}, [](const std::string& folder) { return std::ranges::count(folder, '/'); });
+      return out;
+    };
+
     if (options.dryRun) {
       // The plan as events: what a real run would do, before it looks inside changed files.
       for (const auto& [path, step] : plan) {
@@ -1116,6 +1306,15 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           break;
         default: break;
         }
+      }
+      std::set<std::string> planned;
+      for (const auto& [path, step] : plan) {
+        if (step == Step::DeleteThere) {
+          planned.insert(path);
+        }
+      }
+      for (const auto& folder : goneFolders(planned)) {
+        report.events.push_back({Event::Kind::DeletedThere, folder + "/", "would delete the folder on the server"});
       }
       tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
       return report;
@@ -1163,6 +1362,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         }
       }
     };
+    std::set<std::string> deletedThere;
     std::size_t done = 0;
     // Saved along the way too, so a run cut short (a reboot, a crash) resumes where it was.
     auto saved = std::chrono::steady_clock::now();
@@ -1209,24 +1409,8 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         }
         case Step::DeleteHere: {
           unchangedSinceScan(path, {});
-          // Into the desktop Trash, so it can be brought back. Deleted for good only where
-          // this file system has no Trash.
-          bool trashed = false;
-          if (options.trashToDesktop) {
-            GFile* gfile = g_file_new_for_path(file.c_str());
-            GError* trashError = nullptr;
-            trashed = g_file_trash(gfile, nullptr, &trashError);
-            g_object_unref(gfile);
-            if (!trashed && !g_error_matches(trashError, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED)) {
-              std::string message = trashError ? trashError->message : "unknown error";
-              g_clear_error(&trashError);
-              throw std::runtime_error("could not be moved to the Trash: " + message);
-            }
-            g_clear_error(&trashError);
-          }
-          if (!trashed) {
-            fs::remove(file);
-          }
+          // Into the desktop Trash, so it can be brought back.
+          const bool trashed = discard(file, options.trashToDesktop);
           state.erase(path);
           fs::remove(baseDir / path, error);
           // A folder emptied by deletions from the server goes too, as it did there.
@@ -1243,6 +1427,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         }
         case Step::DeleteThere:
           remote.remove(path, there[path].etag);
+          deletedThere.insert(path);
           state.erase(path);
           fs::remove(baseDir / path, error);
           ++report.deletedThere;
@@ -1371,6 +1556,22 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       }
     }
     saveState(stateFile, identity, state);
+    for (const auto& folder : report.cancelled ? std::vector<std::string>{} : goneFolders(deletedThere)) {
+      try {
+        if (remote.removeFolder(folder)) {
+          report.events.push_back({Event::Kind::DeletedThere, folder + "/", "folder"});
+        }
+      } catch (const std::exception& failure) {
+        report.events.push_back({Event::Kind::Error, folder + "/", failure.what()});
+        if (report.error.empty()) {
+          report.error = failure.what();
+        }
+      }
+      if (!report.events.empty() && report.events.back().path == folder + "/") {
+        tell({.phase = Progress::Phase::Working, .done = plan.size(), .total = plan.size(), .path = folder + "/",
+              .event = &report.events.back()});
+      }
+    }
     tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
   } catch (const std::exception& failure) {
     report.error = failure.what();

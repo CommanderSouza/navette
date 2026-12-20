@@ -53,6 +53,10 @@ Syncing
   sync NAME --dry-run     show what a sync would do, changing nothing
   pause NAME, resume NAME stop and restart syncing a pair
   log [NAME] [-n N] [-f]  recent activity; -f keeps following it
+  conflicts [NAME]        conflict copies waiting to be settled
+  resolve NAME COPY --keep | --use-copy
+                          settle one: keep the file (the copy goes), or put the copy
+                          in its place; what goes is moved to the Trash
   tui                     the interactive view: pairs, activity and log
 
 Service
@@ -252,6 +256,10 @@ int syncHere(const Pair& pair, bool force, bool dryRun = false) {
   };
   const auto report = sync::run(pair.local, pairState(pair.name), remote, options);
   clearLine();
+  for (const auto& link : report.links) {
+    std::println("  {} {}  {}", term::paint("·", term::Grey), term::path(link, term::columns() - 40),
+                 term::paint("symbolic link, not synced", term::Grey));
+  }
   for (const auto& notice : report.notices) {
     std::println("  {}", term::paint(notice, term::Soft));
     if (!dryRun) {
@@ -636,6 +644,61 @@ int main(int argc, char* argv[]) {
         result |= syncHere(pair, force);
       }
       return result;
+    }
+    if (command == "conflicts") {
+      const auto parsed = parseArgs(args, {}, {});
+      words(parsed, 0, 1, "conflicts [NAME]");
+      const auto* only = parsed.words.empty() ? nullptr : &need(parsed.words[0]);
+      std::size_t count = 0;
+      for (const auto& pair : config.pairs) {
+        if (only && pair.name != only->name) {
+          continue;
+        }
+        std::error_code error;
+        if (!fs::is_directory(pair.local, error)) {
+          continue;
+        }
+        const auto found = sync::conflicts(pair.local, [&pair](std::string_view path) { return included(pair, path); });
+        for (const auto& conflict : found) {
+          std::println("{}  {}  {}", term::paint(pair.name, term::Magenta), term::path(conflict.copy, term::columns() - 20),
+                       term::paint("of " + conflict.original, term::Grey));
+        }
+        count += found.size();
+      }
+      if (count == 0) {
+        std::println("{} {}", term::paint("✓", term::Green), "No conflict copies.");
+      } else {
+        std::println("\nSettle one with: navette resolve NAME COPY --keep (the file stays) or --use-copy");
+      }
+      return 0;
+    }
+    if (command == "resolve") {
+      const auto parsed = parseArgs(args, {}, {"--keep", "--use-copy"});
+      words(parsed, 2, 2, "resolve NAME COPY --keep | --use-copy");
+      if (parsed.has("--keep") == parsed.has("--use-copy")) {
+        throw std::runtime_error("say --keep (the file stays, the copy goes) or --use-copy (the copy takes its place)");
+      }
+      const auto& pair = need(parsed.words[0]);
+      auto copy = parsed.words[1];
+      // A path as the shell completes it, from here or absolute, also works.
+      if (const auto full = fs::absolute(copy).lexically_normal(); fs::exists(full)) {
+        const auto inside = full.lexically_relative(pair.local);
+        if (!inside.empty() && !inside.string().starts_with("..")) {
+          copy = inside.generic_string();
+        }
+      }
+      const auto original = sync::conflictOriginal(copy);
+      if (!original || !included(pair, copy)) {
+        throw std::runtime_error(std::format("“{}” is not a conflict copy of {} (see navette conflicts {})", copy,
+                                             pair.name, pair.name));
+      }
+      const bool useCopy = parsed.has("--use-copy");
+      sync::resolveConflict(pair.local, {copy, *original}, useCopy);
+      std::println("{} {}", term::paint("✓", term::Green),
+                   useCopy ? std::format("{} now holds the copy; the old file is in the Trash.", *original)
+                           : std::format("Kept {}; the copy is in the Trash.", *original));
+      request(pair.name, "sync");
+      return 0;
     }
     if (command == "log") {
       const auto parsed = parseArgs(args, {"-n"}, {"-f"});

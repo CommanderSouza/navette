@@ -4,9 +4,9 @@
     python3 tests/webdav_server.py ROOT [PORT] [PREFIX]
 
 Serves ROOT at http://127.0.0.1:PORT/PREFIX/ with PROPFIND (Depth 0 and 1), GET, PUT (with
-If-Match and If-None-Match), DELETE and MKCOL. Folder ETags are computed from everything inside
-them, the way Nextcloud's change whenever anything below changes, so the listing cache can be
-tested too. No authentication: any user and password are accepted.
+If-Match and If-None-Match), DELETE (with If-Match) and MKCOL. Folder ETags are computed from
+everything inside them, the way Nextcloud's change whenever anything below changes, so the
+listing cache can be tested too. No authentication: any user and password are accepted.
 """
 import hashlib
 import os
@@ -126,6 +126,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.local()
         if path is None or not os.path.exists(path):
             return self.reply(404)
+        match = self.headers.get("If-Match")
+        if match and match.strip('"') != (folder_etag(path) if os.path.isdir(path) else file_etag(path)):
+            return self.reply(412)
         shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
         self.reply(204)
 

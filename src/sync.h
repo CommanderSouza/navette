@@ -33,6 +33,9 @@ public:
   // Creates or replaces a file and returns its new ETag; empty `ifMatch` means create only.
   virtual std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) = 0;
   virtual void remove(const std::string& path, const std::string& ifMatch) = 0;
+  // Deletes the folder `path` only while it holds nothing at all on the server (files the
+  // pair's rules leave out count too); returns whether it is gone.
+  virtual bool removeFolder(const std::string& path) = 0;
   // Streamed transfers, for files of any size: straight to and from disk. They return the new
   // ETag. The defaults go through get and put in memory.
   virtual std::string getFile(const std::string& path, const std::filesystem::path& target);
@@ -60,6 +63,7 @@ public:
   std::string get(const std::string& path, std::string& etag) override;
   std::string put(const std::string& path, std::string_view data, const std::string& ifMatch) override;
   void remove(const std::string& path, const std::string& ifMatch) override;
+  bool removeFolder(const std::string& path) override;
   std::string getFile(const std::string& path, const std::filesystem::path& target) override;
   std::string putFile(const std::string& path, const std::filesystem::path& source, const std::string& ifMatch) override;
 
@@ -73,6 +77,8 @@ private:
                    const std::vector<std::string>& headers, std::FILE* download = nullptr,
                    std::FILE* upload = nullptr, std::int64_t uploadSize = 0);
   std::string urlFor(const std::string& path) const;
+  // An href from a listing as a path relative to the folder, or nothing when it is outside.
+  std::optional<std::string> relative(const std::string& href) const;
   void makeFolders(const std::string& path);
   std::string etagOf(const std::string& path);
   std::string m_url;
@@ -114,6 +120,7 @@ struct Report {
   int conflicts = 0;
   std::vector<Event> events;
   std::vector<std::string> notices; // worth a line in the log, not errors
+  std::vector<std::string> links;   // symbolic links here, never followed or synced
   std::string error;                // empty on success
   bool cancelled = false;           // stopped early on request: the rest syncs next time
 };
@@ -134,6 +141,19 @@ std::string sha256(std::string_view data);
 std::optional<std::string> merge3(std::string_view base, std::string_view local, std::string_view remote);
 // "Folder/Note (conflict 2026-12-19 1530).md"; from `copy` 2 on, its number follows the time.
 std::string conflictName(std::string_view path, int copy = 1);
+// The file a conflict copy belongs to: "Folder/Note.md" for the name above, or nothing when
+// `path` is not named like a conflict copy.
+std::optional<std::string> conflictOriginal(std::string_view path);
+struct Conflict {
+  std::string copy;
+  std::string original;
+};
+// The conflict copies waiting in `local` among the files `include` takes, sorted.
+std::vector<Conflict> conflicts(const std::filesystem::path& local, const Filter& include);
+// Settles a conflict here (the next sync carries it to the server): `useCopy` false keeps the
+// file and the copy goes; true puts the copy in the file's place. What goes is moved to the
+// desktop Trash (deleted for good only on a file system without one, or with `trash` false).
+void resolveConflict(const std::filesystem::path& local, const Conflict& conflict, bool useCopy, bool trash = true);
 // A relative path from the server that stays inside the folder: no empty, "." or ".." parts.
 bool safePath(std::string_view path);
 const char* kindName(Event::Kind kind);

@@ -6,6 +6,7 @@
 Nothing outside a temporary folder is touched: config, state and Trash live there too.
 """
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -85,6 +86,33 @@ with tempfile.TemporaryDirectory(prefix="navette-e2e-") as root:
         check(not os.path.exists(os.path.join(local, "Sub/new.md")), "a dry run changes nothing")
         check(navette("sync", "notes").returncode == 0 and os.path.exists(os.path.join(local, "Sub/new.md")),
               "a new server file comes down")
+
+        # A folder deleted here goes on the server too; one still holding a file left out here stays.
+        write(os.path.join(local, "Gone/Deep/a.md"), "a\n")
+        write(os.path.join(local, "Held/b.md"), "b\n")
+        check(navette("sync", "notes").returncode == 0, "sync two new folders")
+        write(os.path.join(served, "Held/c.tmp"), "left out here\n")
+        shutil.rmtree(os.path.join(local, "Gone"))
+        shutil.rmtree(os.path.join(local, "Held"))
+        check(navette("sync", "notes").returncode == 0, "sync the deleted folders")
+        check(not os.path.exists(os.path.join(served, "Gone")), "a folder deleted here is deleted on the server")
+        check(files(served) >= {"Held/c.tmp"} and "Held/b.md" not in files(served),
+              "a folder with a file left out here stays on the server")
+
+        # Conflict copies are listed and settled from the command line.
+        copy = "Sub/keep (conflict 2026-12-19 1530).md"
+        write(os.path.join(local, copy), "the other version\n")
+        check(navette("sync", "notes").returncode == 0 and copy in files(served),
+              "a conflict copy goes up, to be settled on any device")
+        listed = navette("conflicts")
+        check(listed.returncode == 0 and copy in listed.stdout, "conflict copies are listed")
+        check(navette("resolve", "notes", copy).returncode != 0, "resolve needs --keep or --use-copy")
+        check(navette("resolve", "notes", "Sub/keep.md", "--keep").returncode != 0, "only a conflict copy is settled")
+        check(navette("resolve", "notes", "--use-copy", copy).returncode == 0, "the copy takes the file's place")
+        check(navette("sync", "notes").returncode == 0, "sync the settled conflict")
+        with open(os.path.join(served, "Sub/keep.md")) as source:
+            check(source.read() == "the other version\n" and copy not in files(served), "the server follows")
+        check("No conflict copies" in navette("conflicts", "notes").stdout, "nothing left to settle")
 
         # Deleting most files stops until forced, for that pair only.
         for name in ("Sub/keep.md", "Sub/new.md", "top.md"):

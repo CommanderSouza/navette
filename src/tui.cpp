@@ -3,6 +3,7 @@
 #include "config.h"
 #include "journal.h"
 #include "navette_config.h"
+#include "sync.h"
 
 #include <ncurses.h>
 
@@ -10,6 +11,7 @@
 #include <ctime>
 #include <deque>
 #include <format>
+#include <map>
 #include <string>
 
 // Drawn like lazygit in the user's theme: the terminal's 16 colours come from Noctalia, so blue
@@ -140,6 +142,8 @@ private:
   void mouse();
   const Pair* selected() const;
   std::string stateOf(const Pair& pair) const;
+  const std::vector<sync::Conflict>& conflictsOf(const Pair& pair);
+  void resolve(bool useCopy);
   void notice(std::string value) {
     m_notice = std::move(value);
     m_noticeUntil = now() + 4;
@@ -157,6 +161,12 @@ private:
   bool m_allActivity = false;
   int m_scroll = 0;
   bool m_confirmForce = false;
+  // The conflict copies of each pair, found again after each of its runs; one list is open in
+  // the right panel with `c`, and a settling waits for `y`.
+  std::map<std::string, std::pair<std::int64_t, std::vector<sync::Conflict>>> m_conflicts;
+  bool m_conflictsOpen = false;
+  std::size_t m_conflict = 0;
+  int m_confirmResolve = 0; // 1: keep the file, 2: use the copy
   std::string m_notice;
   std::int64_t m_noticeUntil = 0;
   bool m_quit = false;
@@ -174,6 +184,37 @@ std::string Tui::stateOf(const Pair& pair) const {
   if (m_paused.contains(pair.name)) return "paused";
   const auto it = m_status.pairs.find(pair.name);
   return it == m_status.pairs.end() ? "waiting" : it->second.state;
+}
+
+const std::vector<sync::Conflict>& Tui::conflictsOf(const Pair& pair) {
+  const auto it = m_status.pairs.find(pair.name);
+  const auto run = it == m_status.pairs.end() ? 0 : it->second.lastRun;
+  const auto known = m_conflicts.find(pair.name);
+  if (known != m_conflicts.end() && known->second.first == run) {
+    return known->second.second;
+  }
+  std::error_code error;
+  auto& cached = m_conflicts[pair.name];
+  cached = {run, std::filesystem::is_directory(pair.local, error)
+                     ? sync::conflicts(pair.local, [&pair](std::string_view path) { return included(pair, path); })
+                     : std::vector<sync::Conflict>{}};
+  return cached.second;
+}
+
+void Tui::resolve(bool useCopy) {
+  const auto* pair = selected();
+  if (!pair) return;
+  const auto& list = conflictsOf(*pair);
+  if (m_conflict >= list.size()) return;
+  const auto conflict = list[m_conflict];
+  try {
+    sync::resolveConflict(pair->local, conflict, useCopy);
+    notice(useCopy ? "✓ " + conflict.original + " now holds the copy; the old file is in the Trash."
+                   : "✓ Kept " + conflict.original + "; the copy is in the Trash.");
+  } catch (const std::exception& error) {
+    notice(std::string("✗ ") + error.what());
+  }
+  m_conflicts.erase(pair->name); // found again
 }
 
 void Tui::reload() {
@@ -287,6 +328,9 @@ void Tui::draw() {
     line("user", pair->user.empty() ? "—" : pair->user);
     line("checks", std::format("every {}s · and on change", pair->interval), Soft);
     line("hidden", pair->hidden ? "synced" : "left out", Soft);
+    if (const auto count = conflictsOf(*pair).size()) {
+      line("conflicts", std::format("{} to settle · c shows them", count), Yellow);
+    }
     if (!pair->ignore.empty()) {
       std::string patterns;
       for (const auto& pattern : pair->ignore) patterns += (patterns.empty() ? "" : " ") + pattern;
@@ -342,57 +386,92 @@ void Tui::draw() {
     text(detailsTop + detailsHeight - 2, 2, fit("config: " + m_configError, left - 4), Red);
   }
 
-  // [4] Activity, newest first.
   const auto* pair = selected();
-  const bool all = m_allActivity || !pair;
-  std::vector<const LogEntry*> shown;
-  for (auto it = m_log.rbegin(); it != m_log.rend(); ++it) {
-    if (all || it->pair == pair->name) shown.push_back(&*it);
-  }
-  const int capacity = body - 2;
-  m_scroll = std::clamp(m_scroll, 0, std::max(0, static_cast<int>(shown.size()) - capacity));
-  frame(0, left, body, right, 4, all ? "Activity - all pairs" : "Activity - " + pair->name, m_activityFocused,
-        shown.empty() ? "" : std::format("{} of {}", m_scroll + 1, shown.size()));
-  for (int row = 0; row < capacity && m_scroll + row < static_cast<int>(shown.size()); ++row) {
-    const auto& entry = *shown[static_cast<std::size_t>(m_scroll + row)];
-    const auto badge = badgeFor(entry);
-    const int y = 1 + row;
-    int x = left + 2;
-    text(y, x, clock(entry.time), Grey);
-    x += 13;
-    if (all) {
-      text(y, x, fit(entry.pair.empty() ? "navette" : entry.pair, 8), Magenta);
-      x += 9;
+  if (m_conflictsOpen && pair) {
+    // [4] Conflicts of the selected pair: each copy and the file it belongs to.
+    const auto& list = conflictsOf(*pair);
+    m_conflict = list.empty() ? 0 : std::min(m_conflict, list.size() - 1);
+    const int capacity = body - 2;
+    m_scroll = std::clamp(m_scroll, std::max(0, static_cast<int>(m_conflict) - capacity + 1), static_cast<int>(m_conflict));
+    frame(0, left, body, right, 4, "Conflicts - " + pair->name, true,
+          list.empty() ? "" : std::format("{} of {}", m_conflict + 1, list.size()));
+    for (int row = 0; row < capacity && m_scroll + row < static_cast<int>(list.size()); ++row) {
+      const auto index = static_cast<std::size_t>(m_scroll + row);
+      const bool chosen = index == m_conflict;
+      const int y = 1 + row;
+      if (chosen) {
+        ink(Default, true);
+        mvhline(y, left + 1, ' ', right - 2);
+      }
+      text(y, left + 2, "!", Yellow, chosen, A_BOLD);
+      const int room = right - 6;
+      const auto of = "  of " + list[index].original.substr(list[index].original.rfind('/') + 1);
+      const int name = std::max(room / 2, room - columnsOf(of));
+      pathAt(y, left + 4, list[index].copy, name, chosen);
+      text(y, left + 4 + columnsOf(fit(list[index].copy, name, true)), fit(of, room - name), Grey, chosen);
     }
-    text(y, x, badge.glyph, badge.colour, false, A_BOLD);
-    text(y, x + 2, badge.word, badge.colour);
-    x += 8;
-    const int room = left + right - 2 - x;
-    if (entry.path.empty()) {
-      text(y, x, fit(entry.message, room), entry.kind == "error" ? Red : Soft);
-    } else {
-      pathAt(y, x, entry.path, room);
-      if (entry.message != "new" && entry.message != "edit" && !entry.message.empty()) {
-        const int used = columnsOf(fit(entry.path, room, true));
-        text(y, x + used + 2, fit(entry.message, room - used - 2), entry.kind == "error" ? Red : Grey);
+    if (list.empty()) {
+      text(1, left + 2, "No conflict copies. Each one shows here until it is settled.", Soft);
+    }
+  } else {
+    // [4] Activity, newest first.
+    const bool all = m_allActivity || !pair;
+    std::vector<const LogEntry*> shown;
+    for (auto it = m_log.rbegin(); it != m_log.rend(); ++it) {
+      if (all || it->pair == pair->name) shown.push_back(&*it);
+    }
+    const int capacity = body - 2;
+    m_scroll = std::clamp(m_scroll, 0, std::max(0, static_cast<int>(shown.size()) - capacity));
+    frame(0, left, body, right, 4, all ? "Activity - all pairs" : "Activity - " + pair->name, m_activityFocused,
+          shown.empty() ? "" : std::format("{} of {}", m_scroll + 1, shown.size()));
+    for (int row = 0; row < capacity && m_scroll + row < static_cast<int>(shown.size()); ++row) {
+      const auto& entry = *shown[static_cast<std::size_t>(m_scroll + row)];
+      const auto badge = badgeFor(entry);
+      const int y = 1 + row;
+      int x = left + 2;
+      text(y, x, clock(entry.time), Grey);
+      x += 13;
+      if (all) {
+        text(y, x, fit(entry.pair.empty() ? "navette" : entry.pair, 8), Magenta);
+        x += 9;
+      }
+      text(y, x, badge.glyph, badge.colour, false, A_BOLD);
+      text(y, x + 2, badge.word, badge.colour);
+      x += 8;
+      const int room = left + right - 2 - x;
+      if (entry.path.empty()) {
+        text(y, x, fit(entry.message, room), entry.kind == "error" ? Red : Soft);
+      } else {
+        pathAt(y, x, entry.path, room);
+        if (entry.message != "new" && entry.message != "edit" && !entry.message.empty()) {
+          const int used = columnsOf(fit(entry.path, room, true));
+          text(y, x + used + 2, fit(entry.message, room - used - 2), entry.kind == "error" ? Red : Grey);
+        }
       }
     }
-  }
-  if (shown.empty()) {
-    text(1, left + 2, "Nothing yet. Each change shows here as it syncs.", Soft);
+    if (shown.empty()) {
+      text(1, left + 2, "Nothing yet. Each change shows here as it syncs.", Soft);
+    }
   }
 
   // Key hints, lazygit style: "Action: key | …", the version on the right.
   if (m_confirmForce) {
     text(rows - 1, 0, fit(" Force sync may delete many files on one side. y to go ahead, any other key to cancel.", cols), Yellow, false, A_BOLD);
+  } else if (m_confirmResolve) {
+    text(rows - 1, 0, fit(m_confirmResolve == 1 ? " Keep the file and move the copy to the Trash? y to go ahead, any other key to cancel."
+                                                : " Put the copy in the file's place (the file goes to the Trash)? y to go ahead, any other key to cancel.",
+                          cols), Yellow, false, A_BOLD);
   } else if (now() < m_noticeUntil) {
     text(rows - 1, 1, fit(m_notice, cols - 2), Green);
   } else {
     int x = 1;
-    const std::pair<const char*, const char*> hints[] = {{"Sync", "s"},  {"Sync all", "S"}, {"Pause", "p"},
-                                                         {"Force", "f"}, {"All pairs", "a"}, {"Panel", "tab"},
-                                                         {"Reload", "r"}, {"Quit", "q"}};
-    for (const auto& [action, keyName] : hints) {
+    using Hint = std::pair<const char*, const char*>;
+    static const std::vector<Hint> normal{{"Sync", "s"}, {"Sync all", "S"}, {"Pause", "p"}, {"Force", "f"},
+                                          {"Conflicts", "c"}, {"All pairs", "a"}, {"Panel", "tab"}, {"Reload", "r"},
+                                          {"Quit", "q"}};
+    static const std::vector<Hint> settling{{"Keep file", "x"}, {"Use copy", "u"}, {"Sync", "s"},
+                                            {"Back", "c"}, {"Quit", "q"}};
+    for (const auto& [action, keyName] : m_conflictsOpen ? settling : normal) {
       const auto piece = std::format("{}: ", action);
       if (x + columnsOf(piece) + 6 > cols - 16) break;
       text(rows - 1, x, piece, Blue);
@@ -416,7 +495,42 @@ void Tui::key(int ch) {
     }
     return;
   }
+  if (m_confirmResolve) {
+    const bool useCopy = m_confirmResolve == 2;
+    m_confirmResolve = 0;
+    if (ch == 'y' || ch == 'Y') {
+      resolve(useCopy);
+    }
+    return;
+  }
   const auto* pair = selected();
+  if (m_conflictsOpen) {
+    switch (ch) {
+    case KEY_UP:
+    case 'k':
+      if (m_conflict > 0) --m_conflict;
+      return;
+    case KEY_DOWN:
+    case 'j': ++m_conflict; return; // kept in range when drawn
+    case 'x':
+    case 'u':
+      if (pair && m_conflict < conflictsOf(*pair).size()) m_confirmResolve = ch == 'x' ? 1 : 2;
+      return;
+    case 'c':
+    case 27:
+      m_conflictsOpen = false;
+      m_scroll = 0;
+      return;
+    case '\t':
+    case KEY_BTAB:
+    case 'a':
+    case 'f':
+    case 'p':
+    case KEY_PPAGE:
+    case KEY_NPAGE: return; // not while settling
+    default: break;
+    }
+  }
   switch (ch) {
   case KEY_MOUSE: mouse(); break;
   case 'q':
@@ -470,6 +584,14 @@ void Tui::key(int ch) {
     m_allActivity = !m_allActivity;
     m_scroll = 0;
     break;
+  case 'c':
+    if (pair) {
+      m_conflictsOpen = true;
+      m_conflicts.erase(pair->name); // look again now
+      m_conflict = 0;
+      m_scroll = 0;
+    }
+    break;
   case 'r':
     request("*", "reload");
     notice("✓ Asked the daemon to reload the config.");
@@ -491,6 +613,10 @@ void Tui::mouse() {
     return;
   }
   if (!(event.bstate & (BUTTON1_CLICKED | BUTTON1_PRESSED))) return;
+  if (m_conflictsOpen) {
+    if (onActivity && event.y >= 1) m_conflict = static_cast<std::size_t>(m_scroll + event.y - 1);
+    return;
+  }
   m_activityFocused = onActivity;
   const int row = event.y - m_pairsTop - 1;
   if (!onActivity && row >= 0 && row < m_pairsRows && static_cast<std::size_t>(row) < m_config.pairs.size()) {

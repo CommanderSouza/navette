@@ -76,6 +76,7 @@ private:
   GMainLoop* m_loop = nullptr;
   Status m_status;
   std::set<std::string> m_paused;
+  std::map<std::string, std::vector<std::string>> m_links; // per pair: links already in the log
   std::vector<std::unique_ptr<Worker>> m_workers;
   int m_controlFd = -1; // the requests folder and the config file
   guint m_controlSource = 0;
@@ -276,6 +277,16 @@ void Daemon::finishSync(const std::string& name, unsigned run, sync::Report repo
   // The file actions happened whatever became of the pair since: they always go in the log.
   for (const auto& notice : report.notices) {
     appendLog({0, name, "info", "", notice});
+  }
+  // Symbolic links are left out on every run: each goes in the log once.
+  auto& logged = m_links[name];
+  for (const auto& link : report.links) {
+    if (!std::ranges::binary_search(logged, link)) {
+      appendLog({0, name, "info", link, "symbolic link, not synced"});
+    }
+  }
+  if (report.error.empty() || !report.links.empty()) {
+    logged = std::move(report.links);
   }
   auto& status = m_status.pairs[name];
   const bool sameError = !report.error.empty() && report.error == status.lastError;

@@ -3,6 +3,7 @@
 
 #include <string_view>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -61,6 +62,16 @@ public:
     return files[path].second;
   }
   void remove(const std::string& path, const std::string&) override { files.erase(path); }
+  std::vector<std::string> removedFolders;
+  bool removeFolder(const std::string& path) override {
+    for (const auto& [name, file] : files) {
+      if (name.starts_with(path + "/")) {
+        return false; // hidden files count: they are on the server
+      }
+    }
+    removedFolders.push_back(path);
+    return true;
+  }
 };
 
 std::string read(const fs::path& file) {
@@ -101,6 +112,15 @@ int main() {
     }
     check(!merge3(base, scrambled, "x\n" + base), "a long file rewritten whole is kept twice, not merged");
   }
+
+  check(conflictOriginal("Folder/Note (conflict 2026-12-19 1530).md") == "Folder/Note.md"
+            && conflictOriginal("README (conflict 2026-12-19 1530 2)") == "README"
+            && conflictOriginal("a.tar (conflict 2026-12-19 1530).gz") == "a.tar.gz"
+            && conflictOriginal(conflictName("x/Some file.txt", 3)) == "x/Some file.txt"
+            && !conflictOriginal("Note.md") && !conflictOriginal("Note (conflict soon).md")
+            && !conflictOriginal(" (conflict 2026-12-19 1530).md") && !conflictOriginal("a (conflict 2026-12-19 1530)/b.md")
+            && !conflictOriginal("Note (conflict 2026-12-19 1530)x.md"),
+        "conflict copies are known by their names");
 
   check(safePath("a.md") && safePath("Folder/Sub/b.md") && safePath("..hidden/x") && !safePath("../x")
             && !safePath("a/../../x") && !safePath("/etc/passwd") && !safePath("a//b") && !safePath("a/./b")
@@ -317,6 +337,115 @@ int main() {
     check(server.files.contains("Closed/secret.md") && server.files.contains("Listed/seen.md")
               && !report.error.empty() && report.deletedThere == 0,
           "an unreadable folder's files stay on the server");
+  }
+
+  // A rule that leaves files out never deletes them on the server, even when the server
+  // still lists them.
+  {
+    const auto ruled = root / "ruled";
+    MemoryRemote server;
+    server.hidden = true;
+    write(ruled / ".config/app.json", "{}");
+    write(ruled / "Note.md", "n\n");
+    auto everything = options;
+    everything.include = [](std::string_view) { return true; };
+    run(ruled, root / "ruled-state", server, everything);
+    run(ruled, root / "ruled-state", server, options);
+    fs::remove_all(ruled / ".config");
+    report = run(ruled, root / "ruled-state", server, options);
+    check(server.files.contains(".config/app.json") && report.deletedThere == 0 && report.error.empty(),
+          "a file the rules now leave out stays on the server");
+  }
+
+  // A folder deleted here is deleted on the server, deepest first; one that still holds a file
+  // left out here stays, with that file.
+  {
+    const auto tree = root / "tree";
+    const auto treeState = root / "tree-state";
+    MemoryRemote server;
+    for (const auto* name : {"Keep.md", "Other.md", "Gone/a.md", "Gone/Sub/b.md", "Held/c.md"}) {
+      write(tree / name, "x\n");
+    }
+    server.set("Held/.hidden", "h\n");
+    run(tree, treeState, server, options);
+    fs::remove_all(tree / "Gone");
+    fs::remove_all(tree / "Held");
+    report = run(tree, treeState, server, {.include = visible, .trashToDesktop = false, .dryRun = true});
+    check(server.files.contains("Gone/a.md") && server.removedFolders.empty()
+              && std::ranges::count(report.events, std::string("Gone/"), &Event::path) == 1,
+          "a dry run names the folder it would delete");
+    report = run(tree, treeState, server, options);
+    check(report.error.empty() && report.deletedThere == 3 && !server.files.contains("Gone/a.md")
+              && server.removedFolders == std::vector<std::string>{"Gone/Sub", "Gone"},
+          "a folder deleted here goes on the server");
+    check(server.files.contains("Held/.hidden") && std::ranges::count(report.events, std::string("Held/"), &Event::path) == 0,
+          "a folder still holding a file left out here stays on the server");
+    // A folder emptied but still here stays on the server too.
+    fs::remove(tree / "Keep.md");
+    write(tree / "Kept/d.md", "d\n");
+    run(tree, treeState, server, options);
+    fs::remove(tree / "Kept/d.md");
+    server.removedFolders.clear();
+    run(tree, treeState, server, options);
+    check(server.removedFolders.empty() && !server.files.contains("Kept/d.md"), "a folder still here is not deleted");
+  }
+
+  // Symbolic links are never followed or synced, and what they point to is never touched.
+  {
+    const auto linked = root / "linked";
+    const auto linkedState = root / "linked-state";
+    const auto outside = root / "outside";
+    MemoryRemote server;
+    write(outside / "target.md", "outside\n");
+    write(linked / "Was.md", "was\n");
+    write(linked / "Note.md", "n\n");
+    fs::create_directory_symlink(outside, linked / "Away");
+    fs::create_symlink(outside / "target.md", linked / "link.md");
+    report = run(linked, linkedState, server, options);
+    check(report.error.empty() && report.links == std::vector<std::string>{"Away", "link.md"}
+              && !server.files.contains("link.md") && !server.files.contains("Away/target.md"),
+          "links are listed and not uploaded");
+    server.set("Away/new.md", "through the link\n");
+    server.set("link.md", "over the link\n");
+    report = run(linked, linkedState, server, options);
+    check(!fs::exists(outside / "new.md") && read(outside / "target.md") == "outside\n" && fs::is_symlink(linked / "link.md"),
+          "nothing is written through a link");
+    fs::remove(linked / "Was.md");
+    fs::create_symlink(outside / "target.md", linked / "Was.md");
+    report = run(linked, linkedState, server, options);
+    check(server.files.contains("Was.md"), "a file replaced by a link is not deleted on the server");
+    server.files.erase("Was.md");
+    report = run(linked, linkedState, server, options);
+    check(fs::is_symlink(linked / "Was.md") && read(outside / "target.md") == "outside\n", "a link's target is never deleted");
+    check(conflicts(linked, visible).empty(), "no conflicts through links");
+  }
+
+  // Conflict copies are listed and settled: keep the file, or put the copy in its place.
+  {
+    const auto pending = root / "pending";
+    write(pending / "Note.md", "mine\n");
+    write(pending / "Note (conflict 2026-12-19 1530).md", "theirs\n");
+    write(pending / "Sub/Plan.txt", "plan\n");
+    write(pending / "Sub/Plan (conflict 2026-12-19 1530 2).txt", "other plan\n");
+    write(pending / ".hidden/x (conflict 2026-12-19 1530).md", "left out\n");
+    fs::permissions(pending / "Note.md", fs::perms::owner_exec, fs::perm_options::add);
+    const auto found = conflicts(pending, visible);
+    check(found.size() == 2 && found[0].copy == "Note (conflict 2026-12-19 1530).md" && found[0].original == "Note.md"
+              && found[1].original == "Sub/Plan.txt",
+          "conflict copies are listed");
+    resolveConflict(pending, found[0], true, false);
+    check(read(pending / "Note.md") == "theirs\n" && !fs::exists(pending / found[0].copy)
+              && (fs::status(pending / "Note.md").permissions() & fs::perms::owner_exec) != fs::perms::none,
+          "the copy takes the file's place and mode");
+    resolveConflict(pending, found[1], false, false);
+    check(read(pending / "Sub/Plan.txt") == "plan\n" && !fs::exists(pending / found[1].copy), "the file is kept, the copy goes");
+    bool refused = false;
+    try {
+      resolveConflict(pending, {"../x (conflict 2026-12-19 1530).md", "../x.md"}, true, false);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    check(refused, "only conflict copies inside the folder are settled");
   }
 
   fs::remove_all(root);

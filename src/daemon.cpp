@@ -4,6 +4,7 @@
 #include "journal.h"
 #include "sync.h"
 
+#include <gio/gio.h>
 #include <glib-unix.h>
 #include <glib.h>
 #include <sys/inotify.h>
@@ -68,6 +69,7 @@ private:
   void onChange(Worker& worker);
   void schedule(Worker& worker, int seconds);
   void startSync(Worker& worker);
+  void warn(const std::string& name, const sync::Report& report);
   void finishSync(const std::string& name, unsigned run, sync::Report report);
   void readRequests();
   void setState(const std::string& name, const std::string& state);
@@ -82,6 +84,8 @@ private:
   guint m_controlSource = 0;
   int m_configWatch = -1;
   int m_requestWatch = -1;
+  std::map<std::string, std::string> m_warned; // per pair: the problem last shown on the desktop
+  std::map<std::string, std::int64_t> m_failing; // per pair: since when its runs fail
   unsigned m_runs = 0;
   std::string m_configError; // the last one logged, so an unchanged mistake is logged once
 };
@@ -200,6 +204,9 @@ void Daemon::startSync(Worker& worker) {
     status.lastError = "The local folder does not exist: " + worker.pair.local.string();
     status.started = status.lastRun = now();
     setState(worker.pair.name, "error");
+    sync::Report report;
+    report.error = status.lastError;
+    warn(worker.pair.name, report);
     return;
   }
   if (worker.watches.empty()) {
@@ -273,6 +280,42 @@ void Daemon::startSync(Worker& worker) {
   });
 }
 
+// A pair that needs a hand says so on the desktop, once: at once when deletions wait for a
+// forced sync, and after half an hour of failed runs otherwise (a network drop passes by itself).
+void Daemon::warn(const std::string& name, const sync::Report& report) {
+  if (report.error.empty()) {
+    m_warned.erase(name);
+    m_failing.erase(name);
+    return;
+  }
+  const auto since = m_failing.try_emplace(name, now()).first->second;
+  const std::string problem = report.massDelete ? "deletions" : "failing";
+  if ((!report.massDelete && now() - since < 30 * 60) || m_warned[name] == problem) {
+    return;
+  }
+  // Kept for good: letting go of it at once would close it before the message is sent.
+  static GDBusConnection* bus = nullptr;
+  if (!bus && !(bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr))) {
+    return;
+  }
+  g_dbus_connection_set_exit_on_close(bus, false);
+  m_warned[name] = problem;
+  gchar* body = g_markup_escape_text(report.error.c_str(), -1);
+  const auto title = std::format("{}: {}", name, report.massDelete ? "deletions wait for you" : "sync is failing");
+  GVariantBuilder actions;
+  g_variant_builder_init(&actions, G_VARIANT_TYPE("as"));
+  GVariantBuilder hints;
+  g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("local.navette.Sync"));
+  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(2)); // stays until closed
+  g_dbus_connection_call(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                         "org.freedesktop.Notifications", "Notify",
+                         g_variant_new("(susssasa{sv}i)", "Navette", 0U, "local.navette.Sync", title.c_str(), body,
+                                       &actions, &hints, 0),
+                         nullptr, G_DBUS_CALL_FLAGS_NONE, -1, nullptr, nullptr, nullptr);
+  g_free(body);
+}
+
 void Daemon::finishSync(const std::string& name, unsigned run, sync::Report report) {
   // The file actions happened whatever became of the pair since: they always go in the log.
   for (const auto& notice : report.notices) {
@@ -331,10 +374,11 @@ void Daemon::finishSync(const std::string& name, unsigned run, sync::Report repo
   }
   const bool paused = m_paused.contains(name);
   setState(name, paused ? "paused" : report.error.empty() ? "idle" : "error");
+  warn(name, report);
   // Files written by the sync itself show up as changes; another run settles them.
   if (std::exchange(worker->again, false)) {
     schedule(*worker, 2);
-  } else if (!report.error.empty() && worker->pair.interval > 30) {
+  } else if (!report.error.empty() && !report.massDelete && worker->pair.interval > 30) {
     schedule(*worker, 30); // the server may be back sooner than the next check
   }
 }

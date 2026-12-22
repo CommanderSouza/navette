@@ -122,12 +122,13 @@ struct Report {
   std::vector<std::string> notices; // worth a line in the log, not errors
   std::vector<std::string> links;   // symbolic links here, never followed or synced
   std::string error;                // empty on success
+  bool massDelete = false;          // deletions wait for a forced sync (see allowMassDelete)
   bool cancelled = false;           // stopped early on request: the rest syncs next time
 };
 
 struct Options {
   Filter include;               // required
-  bool allowMassDelete = false; // otherwise more than a quarter of the files (and over 5) stops the run
+  bool allowMassDelete = false; // otherwise over a quarter of the files (and over 5) waits, an emptied side stops the run
   bool trashToDesktop = true;   // files deleted on the server go to the desktop Trash
   bool dryRun = false;          // only report what would happen; change nothing on either side
   // What the state belongs to (the local folder and the server's address): when it changes,

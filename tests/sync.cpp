@@ -186,6 +186,49 @@ int main() {
   remote.files.clear();
   report = run(vault, state, remote, options);
   check(!report.error.empty() && fs::exists(vault / "n0.md"), "mass delete stops");
+  {
+    // An edit of the same length whose file keeps its old modification time is still seen.
+    const auto here = root / "same";
+    MemoryRemote there;
+    write(here / "fixed.csv", "Oven,2027-01\n");
+    run(here, root / "same-state", there, options);
+    run(here, root / "same-state", there, options);
+    const auto time = fs::last_write_time(here / "fixed.csv");
+    write(here / "fixed.csv.new", "Oven,2026-12\n");
+    fs::rename(here / "fixed.csv.new", here / "fixed.csv");
+    fs::last_write_time(here / "fixed.csv", time);
+    report = run(here, root / "same-state", there, options);
+    check(report.uploaded == 1 && there.files.at("fixed.csv").first == "Oven,2026-12\n", "an edit with an old date syncs");
+  }
+  {
+    // Many deletions wait, and everything else syncs meanwhile.
+    const auto here = root / "hold";
+    const auto held = root / "hold-state";
+    MemoryRemote there;
+    for (int i = 0; i < 12; ++i) {
+      write(here / std::format("n{}.md", i), "x\n");
+    }
+    run(here, held, there, options);
+    for (int i = 0; i < 6; ++i) {
+      there.files.erase(std::format("n{}.md", i));
+    }
+    write(here / "n11.md", "edited\n");
+    there.set("n10.md", "from there\n");
+    report = run(here, held, there, options);
+    check(report.massDelete && !report.error.empty() && report.deletedHere == 0 && fs::exists(here / "n0.md"), "deletions wait");
+    check(report.uploaded == 1 && report.downloaded == 1, "edits sync while deletions wait");
+    for (int i = 0; i < 40; ++i) {
+      write(here / std::format("m{}.md", i), "x\n");
+    }
+    report = run(here, held, there, options);
+    check(report.uploaded == 40 && report.deletedHere == 0, "new files sync, and the deletions still wait");
+    report = run(here, held, there, options);
+    check(report.massDelete && report.deletedHere == 0, "a smaller share does not let them through");
+    auto force = options;
+    force.allowMassDelete = true;
+    report = run(here, held, there, force);
+    check(report.deletedHere == 6 && report.error.empty() && !fs::exists(here / "n0.md"), "forced, they go");
+  }
   // A stale copy never wins the first sync: the server's version stays the file.
   const auto fresh = root / "fresh";
   MemoryRemote other;

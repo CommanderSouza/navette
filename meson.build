@@ -1,5 +1,5 @@
 project('navette', 'cpp',
-  version: '0.4.0',
+  version: '0.5.0',
   meson_version: '>=1.3',
   default_options: ['cpp_std=c++23', 'warning_level=2', 'buildtype=release'],
 )

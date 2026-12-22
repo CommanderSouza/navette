@@ -5,6 +5,7 @@
 #include <json-glib/json-glib.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -183,17 +184,18 @@ struct Entry {
   std::string hash;
   std::string etag;
   std::int64_t size = -1;  // size and change time of the local file when it was hashed,
-  std::int64_t mtime = 0;  // so an untouched file is not read again
+  std::int64_t ctime = 0;  // so an untouched file is not read again
 };
 
+// Size and change time, not the modification time: that one can stay the same over an edit (a
+// phone's storage does it, and so does `cp -p`), and an edit of the same length would never be
+// seen. The change time moves with every write and rename.
 std::pair<std::int64_t, std::int64_t> stamp(const fs::path& file) {
-  std::error_code error;
-  const auto size = static_cast<std::int64_t>(fs::file_size(file, error));
-  if (error) {
+  struct stat info {};
+  if (::stat(file.c_str(), &info) != 0) {
     return {-1, 0};
   }
-  const auto time = fs::last_write_time(file, error).time_since_epoch().count();
-  return {size, static_cast<std::int64_t>(time)};
+  return {info.st_size, static_cast<std::int64_t>(info.st_ctim.tv_sec) * 1'000'000'000 + info.st_ctim.tv_nsec};
 }
 
 // `identity` gets what the state was saved for, empty when Navette 0.2 saved it.
@@ -217,7 +219,7 @@ std::map<std::string, Entry> loadState(const fs::path& file, std::string& identi
       out[path] = {json_object_get_string_member_with_default(item, "hash", ""),
                    json_object_get_string_member_with_default(item, "etag", ""),
                    json_object_get_int_member_with_default(item, "size", -1),
-                   json_object_get_int_member_with_default(item, "mtime", 0)};
+                   json_object_get_int_member_with_default(item, "ctime", 0)};
     }
     g_list_free(members);
   }
@@ -232,7 +234,7 @@ void saveState(const fs::path& file, const std::string& identity, const std::map
     json_object_set_string_member(item, "hash", entry.hash.c_str());
     json_object_set_string_member(item, "etag", entry.etag.c_str());
     json_object_set_int_member(item, "size", entry.size);
-    json_object_set_int_member(item, "mtime", entry.mtime);
+    json_object_set_int_member(item, "ctime", entry.ctime);
     json_object_set_object_member(files, path.c_str(), item);
   }
   JsonObject* object = json_object_new();
@@ -1080,9 +1082,9 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
     }
     const auto stateFile = stateDir / "state.json";
     const auto withStamp = [](const fs::path& file, Entry entry) {
-      const auto [size, mtime] = stamp(file);
+      const auto [size, ctime] = stamp(file);
       entry.size = size;
-      entry.mtime = mtime;
+      entry.ctime = ctime;
       return entry;
     };
     const auto baseDir = stateDir / "base";
@@ -1107,7 +1109,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       throw std::runtime_error("The local folder does not exist: " + vault.string());
     }
     std::map<std::string, std::string> local; // path -> hash
-    std::map<std::string, std::pair<std::int64_t, std::int64_t>> scanned; // path -> size, mtime
+    std::map<std::string, std::pair<std::int64_t, std::int64_t>> scanned; // path -> size, change time
     // Folders (ending in '/') and files that could not be read: left alone on both sides, as
     // their files would otherwise look deleted.
     std::vector<std::string> unreadable;
@@ -1156,16 +1158,19 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
             walk(it->path(), relative + "/");
           }
         } else if (type == fs::file_type::regular && options.include(relative)) {
-          // Same size and modification time as when last hashed: the hash still holds. The stamp is
+          // Same size and change time as when last hashed: the hash still holds. The stamp is
           // taken before reading, so an edit made while hashing is seen next time.
           const auto stamped = stamp(it->path());
           const auto known = state.find(relative);
-          if (known != state.end() && known->second.size == stamped.first && known->second.mtime == stamped.second
+          if (known != state.end() && known->second.size == stamped.first && known->second.ctime == stamped.second
               && !known->second.hash.empty()) {
             local[relative] = known->second.hash;
           } else {
             try {
               local[relative] = sha256File(it->path());
+              if (known != state.end() && known->second.hash == local[relative]) {
+                std::tie(known->second.size, known->second.ctime) = stamped; // touched, not changed
+              }
             } catch (const std::exception&) {
               const int code = errno;
               if (fs::exists(it->path(), ignored) || ignored) {
@@ -1242,17 +1247,37 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       }
     }
     // Something wiping most files (a broken mount, an emptied folder) should not spread. A side
-    // that is empty while the last sync saw files is that case however few files there were.
+    // that is empty while the last sync saw files is that case however few files there were:
+    // nothing at all syncs then. Otherwise only the deletions wait, and everything else goes on,
+    // so a big clean-up never keeps an edit from the other devices.
     const auto total = std::max<std::size_t>(local.size(), there.size());
     const bool emptied = state.size() >= 2 && (local.empty() || there.empty()) && unreadable.empty();
-    if (!allowMassDelete && deletions > 0 && (emptied || (deletions > 5 && static_cast<std::size_t>(deletions) * 4 > total))) {
+    if (!allowMassDelete && deletions > 0 && emptied) {
       report.error = std::format("Sync stopped: {} {} would be deleted{}. Check both sides, then run "
                                  "`navette sync NAME --force`.",
                                  deletions, deletions == 1 ? "file" : "files",
-                                 !emptied ? "" : local.empty() ? " on the server, as the local folder is empty"
-                                                               : " here, as the server's folder is empty");
+                                 local.empty() ? " on the server, as the local folder is empty"
+                                               : " here, as the server's folder is empty");
+      report.massDelete = true;
       return report;
     }
+    // Deletions that wait keep waiting, also when new files make them a smaller share.
+    const auto heldMark = stateDir / "held";
+    const bool hold = !allowMassDelete && deletions > 5
+                      && (static_cast<std::size_t>(deletions) * 4 > total || fs::exists(heldMark, error));
+    if (hold) {
+      std::erase_if(plan, [](const auto& item) { return item.second == Step::DeleteHere || item.second == Step::DeleteThere; });
+      report.massDelete = true;
+    }
+    if (!options.dryRun) {
+      if (hold) {
+        writeFile(heldMark, "");
+      } else {
+        fs::remove(heldMark, error);
+      }
+    }
+    const auto heldMessage = std::format("{} files would be deleted, so they wait; everything else syncs. Check both "
+                                         "sides, then run `navette sync NAME --force`.", deletions);
 
     // A folder deleted here goes on the server too, after its files: only a folder whose files
     // were synced before (`deleted` holds those just deleted there), that is really missing here
@@ -1315,6 +1340,9 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
       }
       for (const auto& folder : goneFolders(planned)) {
         report.events.push_back({Event::Kind::DeletedThere, folder + "/", "would delete the folder on the server"});
+      }
+      if (hold) {
+        report.error = heldMessage;
       }
       tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
       return report;
@@ -1399,7 +1427,7 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
           const auto hash = sha256File(part);
           unchangedSinceScan(path, part);
           keepMode(file, part);
-          const auto stamped = stamp(part); // a rename keeps size and modification time
+          const auto stamped = stamp(part); // the rename changes the time, so the next scan hashes it once more
           fs::rename(part, file);
           state[path] = {hash, etag, stamped.first, stamped.second};
           saveBaseFile(path, file);
@@ -1571,6 +1599,9 @@ Report run(const fs::path& vault, const fs::path& stateDir, Remote& remote, cons
         tell({.phase = Progress::Phase::Working, .done = plan.size(), .total = plan.size(), .path = folder + "/",
               .event = &report.events.back()});
       }
+    }
+    if (hold && report.error.empty()) {
+      report.error = heldMessage;
     }
     tell({.phase = Progress::Phase::Done, .done = plan.size(), .total = plan.size()});
   } catch (const std::exception& failure) {

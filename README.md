@@ -25,8 +25,11 @@ entry and icon. Part of the Noctalia family of apps.
 - A file deleted on one side is deleted on the other; locally it goes to the desktop Trash
   (deleted for good only on a file system without one), and a folder the server emptied goes
   too. A folder deleted here is deleted on the server after its files, unless it still holds
-  something there (such as a file this pair leaves out). If one run would delete more than a quarter of the files, or every file of one side
-  (an unplugged drive, an emptied folder), it stops and waits for `navette sync NAME --force`.
+  something there (such as a file this pair leaves out).
+- If one run would delete more than a quarter of the files, those deletions wait for `navette
+  sync NAME --force`, and everything else keeps syncing. If one side is empty (an unplugged
+  drive, an emptied folder), nothing syncs until then. A desktop notification tells you, as it
+  does when a pair has failed to sync for half an hour.
 - A file edited while a sync runs keeps the edit: it is never replaced or trashed under you,
   and syncs on the next run. A folder or file that cannot be read is left alone on both sides
   and reported, never taken for deleted. A replaced file keeps its permissions.
@@ -57,7 +60,7 @@ entry and icon. Part of the Noctalia family of apps.
 navette add NAME LOCAL URL --user USER   pair a folder (asks for the password)
 navette login NAME                       store or replace the password
 navette status                           pairs, states, last syncs, errors
-navette sync [NAME] [--force]            sync now (--force: past the mass-delete stop)
+navette sync [NAME] [--force]            sync now (--force: with deletions that wait)
 navette sync NAME --dry-run              show what a sync would do, changing nothing
 navette pause NAME / resume NAME
 navette log [NAME] [-n N] [-f]           activity, optionally following it
@@ -89,7 +92,7 @@ In `navette tui`:
 | Page Up, Page Down, mouse wheel | scroll the activity (the wheel scrolls the panel under the pointer) |
 | `s` / `S` | sync the selected pair / every pair |
 | `p` | pause or resume the selected pair |
-| `f` | force a sync past the mass-delete stop (asks first: `y` goes ahead) |
+| `f` | force a sync, with the deletions that wait (asks first: `y` goes ahead) |
 | `a` | show every pair's activity, or only the selected pair's |
 | `c` | show the selected pair's conflict copies, or go back to the activity |
 | `x` / `u` | in the conflicts: keep the file (the copy goes) / use the copy (asks first: `y` goes ahead) |
